@@ -12,5 +12,6 @@ if [ -z "$VIRTUAL_ENV" ]; then
     fi
 fi
 
-# Run the training script
-python -m scripts.train
+# Run the training script via the training_manager module
+# Pass through all arguments from the bash script (e.g. --run my_exp)
+python -m nano_alpha_zero.training_manager "$@"

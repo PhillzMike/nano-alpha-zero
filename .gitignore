@@ -25,6 +25,7 @@ profiles/
 logs/
 *.log
 test_log.txt
+wandb/
 
 ### IDEs and OS ###
 .vscode/

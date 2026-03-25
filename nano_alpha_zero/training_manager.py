@@ -1,4 +1,5 @@
-# alphazero_py/training_manager.py
+import argparse
+import wandb
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -8,21 +9,37 @@ import numpy as np
 import time
 import os
 import pickle
+import logging
 from queue import Empty
 
 import cProfile
 import pstats
 import io
-from torch.utils.tensorboard import SummaryWriter
-# --- END NEW ---
 
 from .neural_network import AlphaZeroNet, NUM_INPUT_PLANES
+from .checkpoint_manager import save_checkpoint, load_checkpoint, find_latest_step
 from rust_mcts_core_py import MCTS, ChessBoard, GameStatus, POLICY_SIZE, get_move_uci_from_index, IS_DEBUG_BUILD
 
-print(f"IS_DEBUG_BUILD: {IS_DEBUG_BUILD}")
+def print_banner():
+    banner = """
+    █▄▄ ▄▀█ █▄░█ █▄░█ █▀█ ▄▄ ▄▀█ █░░ █▀█ █░█ ▄▀█ ▄▄ ▀█▀ █▀█ ▄▀█ █ █▄░█
+    █▄█ █▀█ █░▀█ █░▀█ █▄█ ░░ █▀█ █▄▄ █▀▀ █▀█ █▀█ ░░ ░█░ █▀▄ █▀█ █ █░▀█
+    """
+    print(banner)
 
-# --- Shared Configuration ---
-CONFIG = {
+def print_config(config):
+    print("─" * 60)
+    print(f"🚀 Run Name: {config['run']}")
+    print(f"📁 Checkpoints: {config['checkpoint_dir']}")
+    print(f"🧠 Architecture: {config['num_residual_blocks']} blocks | {config['num_filters']} filters")
+    print(f"👥 Actors: {config['num_actors']} | Batch Size: {config['training_batch_size']}")
+    print(f"🎮 Games per Actor: {config['games_per_actor']} | Simulations: {config['mcts_simulations']}")
+    print(f"⏱️  Duration: {config['duration']}s | Log every {config['log_every']} steps")
+    print("─" * 60)
+
+# --- Default Configuration ---
+DEFAULT_CONFIG = {
+    "run": "dummy",
     "num_actors": 1,
     "games_per_actor": 512,
     "replay_buffer_size": 50000,
@@ -32,30 +49,34 @@ CONFIG = {
     "temperature": 1.0,
     "temperature_drop_move": 40,
     
-    # --- New/Modified Paths and Settings for Resumability ---
-    "resume_training": True,  # Set to True to resume from the latest checkpoint
     "checkpoint_dir": "./checkpoints/",
-    "training_state_path": "./checkpoints/lower_lr.pth",
     "replay_buffer_path": "./checkpoints/test_replay_buffer.pkl",
     "model_save_interval": 50,
-    # ---------------------------------------------------------
+    "log_every": 1,
 
     "queue_max_size": 40000, 
     "mcts_params": {
         "c_puct": 4,
         "dirichlet_epsilon": 0.25,
         "dirichlet_alpha": 0.3
-    }
+    },
+    # Network Architecture
+    "num_residual_blocks": 10,
+    "num_filters": 256,
+    "duration": 3600,
 }
 
 PADDING_FEN = "8/k7/8/K7/8/8/8/8 w - - 0 1"
 padding_board = ChessBoard(fen=PADDING_FEN)
 PADDING_TENSOR_SINGLE = padding_board.to_feature_planes()
 
-torch.backends.cudnn.benchmark = True
-torch.backends.cuda.matmul.allow_tf32 = True
-torch.backends.cudnn.allow_tf32 = True
-print("TF32 support for CUDA is enabled.")
+# Move these into a suppressed block or function
+def setup_tf32():
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+setup_tf32()
 
 class NumpyReplayBuffer:
     """
@@ -83,19 +104,17 @@ class NumpyReplayBuffer:
 
     def __len__(self):
         return self.size
-# --- END NEW ---
 
 class NNEvaluator:
-    def __init__(self, model, device):
+    def __init__(self, model, device, config):
         self.model = model
         self.device = device
-        self.max_batch_size = CONFIG["games_per_actor"]
+        self.config = config
+        self.max_batch_size = config["games_per_actor"]
         self.model.eval()
         self.use_amp_inference = (device.type == 'cuda' and torch.cuda.is_bf16_supported())
 
     def __call__(self, board_features_batch):
-        # if board_features_batch.shape[0] == 512:
-            # print("The current batch length is ", board_features_batch.shape[0]);
         current_batch_size = board_features_batch.shape[0]
 
         if current_batch_size < self.max_batch_size:
@@ -149,12 +168,9 @@ def actor_process(process_id, device_id, data_queue, stop_event, config):
     torch.backends.cudnn.benchmark = True
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    print(f"[Actor {process_id} on GPU {device_id}] Starting.")
-    print(f"[Actor {process_id}] Process ID (PID): {os.getpid()}")
     device = torch.device(f"cuda:{device_id}" if torch.cuda.is_available() else "cpu")
-    net = AlphaZeroNet().to(device)
+    net = AlphaZeroNet(num_residual_blocks=config["num_residual_blocks"], num_filters=config["num_filters"]).to(device)
     if device.type == 'cuda':
-        print(f"[Actor {process_id}] Compiling model for inference...")
         net = torch.compile(net, mode='max-autotune', fullgraph=True)
 
     mcts = MCTS(**config["mcts_params"])
@@ -167,18 +183,16 @@ def actor_process(process_id, device_id, data_queue, stop_event, config):
 
     last_model_mtime = 0
     nn_evaluator = None
-    model_path = config["training_state_path"]
 
     while not stop_event.is_set():
         try:
-            if os.path.exists(model_path):
-                current_mtime = os.path.getmtime(model_path)
-                if current_mtime > last_model_mtime:
-                    # Load from the consolidated checkpoint
-                    checkpoint = torch.load(model_path, map_location=device)
-                    net.load_state_dict(checkpoint['model_state_dict'])
-                    nn_evaluator = NNEvaluator(net, device)
-                    last_model_mtime = current_mtime
+            latest_step = find_latest_step(config["checkpoint_dir"])
+            if latest_step is not None and latest_step > last_model_mtime:
+                # Load from the consolidated checkpoint
+                model_state, _, _ = load_checkpoint(config["checkpoint_dir"], latest_step, device)
+                net.load_state_dict(model_state)
+                nn_evaluator = NNEvaluator(net, device, config)
+                last_model_mtime = latest_step
             
             if nn_evaluator is None:
                 time.sleep(1)
@@ -200,7 +214,6 @@ def actor_process(process_id, device_id, data_queue, stop_event, config):
             current_board = boards[i]
             policy = policies[i]
             
-            # quantized_policy = policy.astype(np.float16)
             game_histories[i].append([current_board, policy])
 
             move_uci = select_move(policy, current_board, config)
@@ -219,9 +232,6 @@ def actor_process(process_id, device_id, data_queue, stop_event, config):
                 if status == GameStatus.Checkmate:
                     terminal_value = 1.0
                 
-                # terminal_policy = np.zeros(POLICY_SIZE, dtype=np.float16)
-                # game_histories[i].append([new_board, terminal_policy])
-
                 current_value = terminal_value
                 for board_state, pol in reversed(game_histories[i]):
                     data_queue.put([board_state.fen, board_state.move_count, pol, current_value])
@@ -234,48 +244,42 @@ def actor_process(process_id, device_id, data_queue, stop_event, config):
 
 def trainer_process(data_queue, stop_event, config):
     print("[Trainer] Starting.")
-    writer = SummaryWriter('runs/alphazero_chess_experiment_lower_lr')
+    use_wandb = not config.get("no_wandb", False)
+    wandb_run = wandb.init(project="nano-alpha-zero", name=config["run"], config=config) if use_wandb else None
+    
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     use_amp = False
     if device.type == 'cuda':
-        torch.backends.cudnn.benchmark = True
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        print("[Trainer] TF32 support for CUDA is enabled.")
         if torch.cuda.is_bf16_supported():
             use_amp = True
-            print("[Trainer] BFloat16 is supported. Using mixed-precision training (AMP).")
-        else:
-            print("[Trainer] BFloat16 not supported. Using standard FP32 training.")
 
-    net = AlphaZeroNet().to(device)
+    net = AlphaZeroNet(num_residual_blocks=config["num_residual_blocks"], num_filters=config["num_filters"]).to(device)
     if device.type == 'cuda':
         print("[Trainer] Compiling model for training...")
         net = torch.compile(net, mode='max-autotune')
 
-    # Recommendation: Use a lower learning rate
-    optimizer = optim.AdamW(net.parameters(), lr=2e-4, weight_decay=1e-4)
+    optimizer = optim.AdamW(net.parameters(), lr=config.get("lr", 2e-4), weight_decay=config.get("weight_decay", 1e-4))
 
-    training_state_path = config["training_state_path"]
+    checkpoint_dir = config["checkpoint_dir"]
     replay_buffer_path = config["replay_buffer_path"]
-    temp_state_path = training_state_path + ".tmp"
-    os.makedirs(config["checkpoint_dir"], exist_ok=True)
+    os.makedirs(checkpoint_dir, exist_ok=True)
 
     step = 0
     replay_buffer = NumpyReplayBuffer(capacity=config["replay_buffer_size"])
     total_checkmates = 0
     total_draws = 0
 
-    if config["resume_training"]:
+    latest_step = find_latest_step(checkpoint_dir)
+    if latest_step is not None:
         try:
-            if os.path.exists(training_state_path):
-                print(f"[Trainer] Resuming training from {training_state_path}")
-                checkpoint = torch.load(training_state_path, map_location=device)
-                net.load_state_dict(checkpoint['model_state_dict'])
-                optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-                step = checkpoint['step']
-                print(f"[Trainer] Loaded model and optimizer state from step {step}.")
+            print(f"[Trainer] Resuming training from step {latest_step}")
+            model_state, optimizer_state, metadata = load_checkpoint(checkpoint_dir, latest_step, device)
+            net.load_state_dict(model_state)
+            if optimizer_state:
+                optimizer.load_state_dict(optimizer_state)
+            step = latest_step
+            print(f"[Trainer] Loaded model and optimizer state from step {step}.")
 
             if os.path.exists(replay_buffer_path):
                 with open(replay_buffer_path, 'rb') as f:
@@ -287,23 +291,23 @@ def trainer_process(data_queue, stop_event, config):
             step = 0
             replay_buffer = NumpyReplayBuffer(capacity=config["replay_buffer_size"])
 
-    if step == 0:
+    if step == 0 and not config.get("profile", False):
         print("[Trainer] Starting new training run. Saving initial state.")
-        torch.save({
-            'step': step,
-            'model_state_dict': net.state_dict(),
-            'optimizer_state_dict': optimizer.state_dict(),
-        }, temp_state_path)
-        os.rename(temp_state_path, training_state_path)
+        metadata = {
+            "step": 0,
+            "config": config,
+        }
+        save_checkpoint(checkpoint_dir, 0, net.state_dict(), optimizer.state_dict(), metadata)
 
     batch_size = config["training_batch_size"]
     min_batch_size = config["min_batch_size"]
     training_started = False
     
-    # Counter for new samples to pace the trainer
     samples_collected_since_last_train = 0
+    total_training_time = 0
 
     while not stop_event.is_set():
+        t0 = time.time()
         new_samples = 0
         while True:
             try:
@@ -319,28 +323,20 @@ def trainer_process(data_queue, stop_event, config):
             except Empty:
                 break
         
-        # Check if the minimum buffer size has been reached to start training
         if not training_started:
             if len(replay_buffer) >= min_batch_size:
                 print("[Trainer] Minimum buffer size reached. Starting training.")
                 training_started = True
             else:
-                # Wait for more data if not ready to train
                 time.sleep(1)
                 continue
         
-        # --- MODIFIED TRAINING LOOP LOGIC ---
         samples_collected_since_last_train += new_samples
 
-        # Only train if enough NEW samples have been collected for at least one batch
         if samples_collected_since_last_train >= batch_size:
-            # Number of training updates is proportional to the new data
             num_updates = (samples_collected_since_last_train // batch_size) * 10
 
             for i in range(num_updates):
-                # net.train()
-                
-                # Sample from the buffer for this training step
                 samples = replay_buffer.sample(batch_size)
                 fen_states, move_counts, policies, values = zip(*samples)
 
@@ -348,18 +344,9 @@ def trainer_process(data_queue, stop_event, config):
                 policy_array = np.array(policies, dtype=np.float32)
                 value_array = np.array(values, dtype=np.float32)
 
-                state_batch = torch.from_numpy(state_array)
-                policy_batch = torch.from_numpy(policy_array)
-                value_batch = torch.from_numpy(value_array).view(-1, 1)
-
-                if device.type == 'cuda':
-                    state_batch, policy_batch, value_batch = (
-                        state_batch.to(device, non_blocking=True),
-                        policy_batch.to(device, non_blocking=True),
-                        value_batch.to(device, non_blocking=True)
-                    )
-                else:
-                    state_batch, policy_batch, value_batch = state_batch.to(device), policy_batch.to(device), value_batch.to(device)
+                state_batch = torch.from_numpy(state_array).to(device, non_blocking=True)
+                policy_batch = torch.from_numpy(policy_array).to(device, non_blocking=True)
+                value_batch = torch.from_numpy(value_array).view(-1, 1).to(device, non_blocking=True)
 
                 optimizer.zero_grad(set_to_none=True)
 
@@ -373,49 +360,57 @@ def trainer_process(data_queue, stop_event, config):
                 optimizer.step()
                 step += 1
 
-                # Logging and saving logic (runs inside the update loop)
-                if step > 0 and step % 1 == 0:
-                    writer.add_scalar('Loss/Total', total_loss.item(), step)
-                    writer.add_scalar('Loss/Policy', policy_loss.item(), step)
-                    writer.add_scalar('Loss/Value', value_loss.item(), step)
-                    writer.add_scalar('Buffer/Replay_Buffer_Size', len(replay_buffer), step)
-                    writer.add_scalar('Buffer/Queue_Size', data_queue.qsize(), step)
-                    writer.add_scalar('Game/Cumulative_Checkmates', total_checkmates, step)
-                    writer.add_scalar('Game/Cumulative_Draws', total_draws, step)
+                dt = time.time() - t0
+                total_training_time += dt
+                t0 = time.time()
 
-                if step > 0 and step % config["model_save_interval"] == 0:
-                    torch.save({
-                        'step': step,
-                        'model_state_dict': net.state_dict(),
-                        'optimizer_state_dict': optimizer.state_dict(),
-                    }, temp_state_path)
-                    os.rename(temp_state_path, training_state_path)
+                if step % config["log_every"] == 0:
+                    games_per_sec = samples_collected_since_last_train / dt if dt > 0 else 0
+                    print(f"step {step:06d} | loss: {total_loss.item():.4f} | policy_loss: {policy_loss.item():.4f} | value_loss: {value_loss.item():.4f} | dt: {dt*1000:.2f}ms | games/sec: {games_per_sec:.2f}")
+                    
+                    if wandb_run:
+                        wandb_run.log({
+                            "step": step,
+                            "loss/total": total_loss.item(),
+                            "loss/policy": policy_loss.item(),
+                            "loss/value": value_loss.item(),
+                            "buffer/size": len(replay_buffer),
+                            "buffer/queue": data_queue.qsize(),
+                            "game/checkmates": total_checkmates,
+                            "game/draws": total_draws,
+                            "stats/games_per_sec": games_per_sec,
+                        })
 
-            # Reset the counter, keeping the remainder
+                if step > 0 and step % config["model_save_interval"] == 0 and not config.get("profile", False):
+                    metadata = {
+                        "step": step,
+                        "config": config,
+                        "total_training_time": total_training_time,
+                    }
+                    save_checkpoint(checkpoint_dir, step, net.state_dict(), optimizer.state_dict(), metadata)
+
             samples_collected_since_last_train %= batch_size
         else:
-            # If not enough new data has been gathered, wait to prevent busy-looping
             time.sleep(0.01)
-        
-        # net.eval()
 
-    # --- Final saving logic on shutdown ---
     print(f"\n[Trainer] Shutdown signal received. Saving final state at step {step}...")
-    torch.save({
-        'step': step,
-        'model_state_dict': net.state_dict(),
-        'optimizer_state_dict': optimizer.state_dict(),
-    }, training_state_path)
-    print(f"[Trainer] Saved training state to {training_state_path}")
+    if not config.get("profile", False):
+        metadata = {
+            "step": step,
+            "config": config,
+            "total_training_time": total_training_time,
+        }
+        save_checkpoint(checkpoint_dir, step, net.state_dict(), optimizer.state_dict(), metadata)
     
     try:
         with open(replay_buffer_path, 'wb') as f:
             pickle.dump(replay_buffer, f)
-        print(f"[Trainer] Saved replay buffer with {len(replay_buffer)} experiences to {replay_buffer_path}")
+        print(f"[Trainer] Saved replay buffer to {replay_buffer_path}")
     except Exception as e:
         print(f"[Trainer] Error saving replay buffer: {e}")
 
-    writer.close()
+    if wandb_run:
+        wandb_run.finish()
     print("[Trainer] Shutdown complete.")
 
 def select_move_by_sampling(policy, board, temperature):
@@ -490,7 +485,10 @@ def profiled_trainer_process(data_queue, stop_event, config):
     print(f"--- End Trainer Profile ---\n")
 
 
-def run_parallel_training(duration_seconds, profile=False):
+def run_parallel_training(config):
+    duration_seconds = config["duration"]
+    profile = config.get("profile", False)
+    
     try:
         mp.set_start_method('spawn', force=True)
     except RuntimeError:
@@ -503,8 +501,7 @@ def run_parallel_training(duration_seconds, profile=False):
         num_gpus = 0
         print("[Manager] No GPUs found, using CPU.")
 
-    data_queue = mp.Queue(maxsize=CONFIG["queue_max_size"])
-    
+    data_queue = mp.Queue(maxsize=config["queue_max_size"])
     stop_event = mp.Event()
     
     all_processes = []
@@ -512,14 +509,13 @@ def run_parallel_training(duration_seconds, profile=False):
     trainer_target = profiled_trainer_process if profile else trainer_process
     actor_target = profiled_actor_process if profile else actor_process
 
-    trainer = mp.Process(target=trainer_target, args=(data_queue, stop_event, CONFIG))
+    trainer = mp.Process(target=trainer_target, args=(data_queue, stop_event, config))
     trainer.start()
     all_processes.append(trainer)
 
-    for i in range(CONFIG["num_actors"]):
-        # Assign a GPU to each actor in a round-robin fashion
+    for i in range(config["num_actors"]):
         device_id = i % num_gpus if num_gpus > 0 else "cpu"
-        actor = mp.Process(target=actor_target, args=(i, device_id, data_queue, stop_event, CONFIG))
+        actor = mp.Process(target=actor_target, args=(i, device_id, data_queue, stop_event, config))
         actor.start()
         all_processes.append(actor)
     
@@ -536,7 +532,6 @@ def run_parallel_training(duration_seconds, profile=False):
         print("\n[Manager] Keyboard interrupt received. Signaling processes to stop...")
         stop_event.set()
 
-
     if not stop_event.is_set():
         print("\n[Manager] Time limit reached. Signaling processes to stop...")
         stop_event.set()
@@ -545,3 +540,44 @@ def run_parallel_training(duration_seconds, profile=False):
         p.join()
     
     print("[Manager] All processes have shut down.")
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="AlphaZero Chess Training")
+    
+    # Logging & Runtime
+    parser.add_argument("--run", type=str, default=None, help="WandB run name (default: auto-generated dXfY)")
+    parser.add_argument("--no-wandb", action="store_true", help="Disable WandB logging")
+    parser.add_argument("--duration", type=int, default=3600, help="Training duration in seconds")
+    parser.add_argument("--checkpoint-dir", type=str, default="./checkpoints/", help="Dir to save checkpoints")
+    parser.add_argument("--log-every", type=int, default=100, help="Steps between logging")
+    parser.add_argument("--save-every", type=int, dest="model_save_interval", default=500, help="Steps between checkpoints")
+    parser.add_argument("--profile", action="store_true", help="Enable profiling (disables checkpoints)")
+    
+    # Hyperparameters
+    parser.add_argument("--num-actors", type=int, default=1, help="Number of actor processes")
+    parser.add_argument("--games-per-actor", type=int, default=512, help="Parallel games per actor")
+    parser.add_argument("--batch-size", type=int, dest="training_batch_size", default=256, help="Training batch size")
+    parser.add_argument("--min-batch-size", type=int, dest="min_batch_size", default=10000, help="Minimum buffer size before training starts")
+    parser.add_argument("--lr", type=float, default=2e-4, help="Learning rate")
+    
+    # Network Architecture
+    parser.add_argument("--num-res-blocks", type=int, dest="num_residual_blocks", default=10, help="Number of residual blocks")
+    parser.add_argument("--num-filters", type=int, default=256, help="Number of filters in conv layers")
+    
+    args = parser.parse_args()
+    
+    # Merge with default config
+    config = DEFAULT_CONFIG.copy()
+    config.update(vars(args))
+    
+    # Auto-generate run name if not provided
+    if config["run"] is None:
+        config["run"] = f"d{config['num_residual_blocks']}f{config['num_filters']}"
+    
+    # Organize checkpoints into subdirectories by run name
+    config["checkpoint_dir"] = os.path.join(config["checkpoint_dir"], config["run"])
+    
+    print_banner()
+    print_config(config)
+    
+    run_parallel_training(config)
