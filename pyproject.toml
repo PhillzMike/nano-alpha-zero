@@ -8,7 +8,8 @@ dependencies = [
     "maturin",
     "torch",
     "pygame",
-    "tensorboard"
+    "tensorboard",
+    "wandb"
 ]
 
 [build-system]

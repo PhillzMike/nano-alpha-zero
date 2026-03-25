@@ -12,6 +12,16 @@ if [ -z "$VIRTUAL_ENV" ]; then
     fi
 fi
 
+cd rust_mcts_core
+
+maturin develop --release
+
+cd ..
+
 # Run the training script via the training_manager module
 # Pass through all arguments from the bash script (e.g. --run my_exp)
-python -m nano_alpha_zero.training_manager "$@"
+python -m nano_alpha_zero.training_manager \
+    --duration 300 \
+    --num-actors 2 \
+    --num-filters 64
+    

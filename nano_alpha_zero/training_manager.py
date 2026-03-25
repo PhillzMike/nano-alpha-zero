@@ -45,7 +45,7 @@ DEFAULT_CONFIG = {
     "replay_buffer_size": 50000,
     "training_batch_size": 256,
     'min_batch_size': 10000,
-    "mcts_simulations": 800,
+    "mcts_simulations": 50,
     "temperature": 1.0,
     "temperature_drop_move": 40,
     
@@ -158,8 +158,47 @@ class NNEvaluator:
     def moveToCpu(self, tensor):
         return tensor.to('cpu', non_blocking=True)
 
+def logging_process(log_queue, stop_event, config):
+    print("[Logger] Starting.")
+    use_wandb = not config.get("no_wandb", False)
+    wandb_run = wandb.init(project="nano-alpha-zero", name=config["run"], config=config) if use_wandb else None
 
-def actor_process(process_id, device_id, data_queue, stop_event, config):
+    total_checkmates = 0
+    total_draws = 0
+    game_lengths = []
+
+    while not stop_event.is_set():
+        try:
+            msg = log_queue.get(timeout=1.0)
+            if msg['type'] == 'game_result':
+                if msg.get('checkmate'):
+                    total_checkmates += 1
+                else:
+                    total_draws += 1
+                if 'game_length' in msg:
+                    game_lengths.append(msg['game_length'])
+            elif msg['type'] == 'train_stats':
+                step = msg.get('step')
+                log_dict = msg.get('data', {})
+                
+                log_dict["game/checkmates"] = total_checkmates
+                log_dict["game/draws"] = total_draws
+                if game_lengths:
+                    log_dict["game/avg_length"] = sum(game_lengths) / len(game_lengths)
+                    log_dict["game/max_length"] = max(game_lengths)
+                    log_dict["game/min_length"] = min(game_lengths)
+                    game_lengths = []
+                
+                if wandb_run:
+                    wandb_run.log(log_dict, step=step)
+        except Empty:
+            continue
+
+    if wandb_run:
+        wandb_run.finish()
+    print("[Logger] Shutdown complete.")
+
+def actor_process(process_id, device_id, data_queue, log_queue, stop_event, config):
     """
     Actor process now loads the model from the consolidated training state checkpoint.
     """
@@ -181,7 +220,7 @@ def actor_process(process_id, device_id, data_queue, stop_event, config):
     total_games_played_by_actor = 0
     mcts_search_calls = 0
 
-    last_model_mtime = 0
+    last_model_mtime = -1
     nn_evaluator = None
 
     while not stop_event.is_set():
@@ -228,7 +267,12 @@ def actor_process(process_id, device_id, data_queue, stop_event, config):
                 terminal_value = 0.0
                 status = new_board.get_game_status()
 
-                data_queue.put({'type': 'game_result', 'checkmate': status == GameStatus.Checkmate})
+                log_queue.put({
+                    'type': 'game_result', 
+                    'checkmate': status == GameStatus.Checkmate,
+                    'actor_id': process_id,
+                    'game_length': len(game_histories[i])
+                })
                 if status == GameStatus.Checkmate:
                     terminal_value = 1.0
                 
@@ -240,12 +284,12 @@ def actor_process(process_id, device_id, data_queue, stop_event, config):
                 boards[i] = ChessBoard()
                 game_histories[i] = []
 
+    data_queue.cancel_join_thread()
+    log_queue.cancel_join_thread()
     print(f"[Actor {process_id}] Shutting down. Played {total_games_played_by_actor} games and called mcts.search {mcts_search_calls} times.")
 
-def trainer_process(data_queue, stop_event, config):
+def trainer_process(data_queue, log_queue, stop_event, config):
     print("[Trainer] Starting.")
-    use_wandb = not config.get("no_wandb", False)
-    wandb_run = wandb.init(project="nano-alpha-zero", name=config["run"], config=config) if use_wandb else None
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -265,10 +309,8 @@ def trainer_process(data_queue, stop_event, config):
     replay_buffer_path = config["replay_buffer_path"]
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    step = 0
     replay_buffer = NumpyReplayBuffer(capacity=config["replay_buffer_size"])
-    total_checkmates = 0
-    total_draws = 0
+    step = 0
 
     latest_step = find_latest_step(checkpoint_dir)
     if latest_step is not None:
@@ -312,14 +354,8 @@ def trainer_process(data_queue, stop_event, config):
         while True:
             try:
                 sample = data_queue.get_nowait()
-                if isinstance(sample, dict) and sample.get('type') == 'game_result':
-                    if sample['checkmate']:
-                        total_checkmates += 1
-                    else:
-                        total_draws += 1
-                else:
-                    replay_buffer.add(sample)
-                    new_samples += 1
+                replay_buffer.add(sample)
+                new_samples += 1
             except Empty:
                 break
         
@@ -368,18 +404,19 @@ def trainer_process(data_queue, stop_event, config):
                     games_per_sec = samples_collected_since_last_train / dt if dt > 0 else 0
                     print(f"step {step:06d} | loss: {total_loss.item():.4f} | policy_loss: {policy_loss.item():.4f} | value_loss: {value_loss.item():.4f} | dt: {dt*1000:.2f}ms | games/sec: {games_per_sec:.2f}")
                     
-                    if wandb_run:
-                        wandb_run.log({
-                            "step": step,
+                    log_queue.put({
+                        'type': 'train_stats',
+                        'step': step,
+                        'data': {
                             "loss/total": total_loss.item(),
                             "loss/policy": policy_loss.item(),
                             "loss/value": value_loss.item(),
                             "buffer/size": len(replay_buffer),
                             "buffer/queue": data_queue.qsize(),
-                            "game/checkmates": total_checkmates,
-                            "game/draws": total_draws,
+                            "train/lr": optimizer.param_groups[0]['lr'],
                             "stats/games_per_sec": games_per_sec,
-                        })
+                        }
+                    })
 
                 if step > 0 and step % config["model_save_interval"] == 0 and not config.get("profile", False):
                     metadata = {
@@ -409,8 +446,6 @@ def trainer_process(data_queue, stop_event, config):
     except Exception as e:
         print(f"[Trainer] Error saving replay buffer: {e}")
 
-    if wandb_run:
-        wandb_run.finish()
     print("[Trainer] Shutdown complete.")
 
 def select_move_by_sampling(policy, board, temperature):
@@ -462,10 +497,10 @@ def get_best_legal_move(policy, board):
             
     assert False, f"Policy from MCTS did not contain any legal moves for FEN: {board.fen()}"
 
-def profiled_actor_process(process_id, device_id, data_queue, stop_event, config):
+def profiled_actor_process(process_id, device_id, data_queue, log_queue, stop_event, config):
     profiler = cProfile.Profile()
     profiler.enable()
-    actor_process(process_id, device_id, data_queue, stop_event, config)
+    actor_process(process_id, device_id, data_queue, log_queue, stop_event, config)
     profiler.disable()
     
     print(f"\n--- Actor {process_id} Profile (Top 30) ---")
@@ -473,10 +508,10 @@ def profiled_actor_process(process_id, device_id, data_queue, stop_event, config
     stats.print_stats(50)
     print(f"--- End Actor {process_id} Profile ---\n")
 
-def profiled_trainer_process(data_queue, stop_event, config):
+def profiled_trainer_process(data_queue, log_queue, stop_event, config):
     profiler = cProfile.Profile()
     profiler.enable()
-    trainer_process(data_queue, stop_event, config)
+    trainer_process(data_queue, log_queue, stop_event, config)
     profiler.disable()
 
     print(f"\n--- Trainer Profile (Top 30) ---")
@@ -502,6 +537,7 @@ def run_parallel_training(config):
         print("[Manager] No GPUs found, using CPU.")
 
     data_queue = mp.Queue(maxsize=config["queue_max_size"])
+    log_queue = mp.Queue(maxsize=10000)
     stop_event = mp.Event()
     
     all_processes = []
@@ -509,13 +545,17 @@ def run_parallel_training(config):
     trainer_target = profiled_trainer_process if profile else trainer_process
     actor_target = profiled_actor_process if profile else actor_process
 
-    trainer = mp.Process(target=trainer_target, args=(data_queue, stop_event, config))
+    logger = mp.Process(target=logging_process, args=(log_queue, stop_event, config))
+    logger.start()
+    all_processes.append(logger)
+
+    trainer = mp.Process(target=trainer_target, args=(data_queue, log_queue, stop_event, config))
     trainer.start()
     all_processes.append(trainer)
 
     for i in range(config["num_actors"]):
         device_id = i % num_gpus if num_gpus > 0 else "cpu"
-        actor = mp.Process(target=actor_target, args=(i, device_id, data_queue, stop_event, config))
+        actor = mp.Process(target=actor_target, args=(i, device_id, data_queue, log_queue, stop_event, config))
         actor.start()
         all_processes.append(actor)
     
@@ -536,8 +576,15 @@ def run_parallel_training(config):
         print("\n[Manager] Time limit reached. Signaling processes to stop...")
         stop_event.set()
 
+    print("[Manager] Waiting for processes to shut down gracefully...")
     for p in all_processes:
-        p.join()
+        p.join(timeout=3.0)
+
+    for p in all_processes:
+        if p.is_alive():
+            print(f"[Manager] Force terminating {p.name}...")
+            p.terminate()
+            p.join()
     
     print("[Manager] All processes have shut down.")
 
