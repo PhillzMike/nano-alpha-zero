@@ -1,0 +1,33 @@
+### Python ###
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.venv/
+.env
+
+### Rust ###
+**/target/
+
+### Model Artifacts ###
+checkpoints/
+*.pth
+*.pt
+*.h5
+latest_model.pth
+test_model.pth
+processed_chess_data.h5
+
+### Logs and Profiles ###
+profiles/
+*.svg
+logs/
+*.log
+test_log.txt
+
+### IDEs and OS ###
+.vscode/
+.idea/
+.DS_Store
+rust_mcts_core/target/

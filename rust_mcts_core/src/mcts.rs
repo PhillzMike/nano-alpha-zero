@@ -1,0 +1,316 @@
+use crate::chess_board::{BOARD_SIZE, GameStatus, NUM_INPUT_PLANES, Player, PyChessBoard};
+use crate::move_encoding::{POLICY_SIZE, move_to_index};
+use chess::ChessMove;
+use numpy::{PyReadonlyArrayDyn, ToPyArray};
+use pyo3::prelude::*;
+use pyo3::types::{PyList, PyTuple};
+use rand::thread_rng;
+use rand_distr::{Dirichlet, Distribution};
+use rayon::prelude::*;
+use std::ops::Deref;
+
+pub struct Node {
+    state: PyChessBoard,
+    player: Player,
+    prior: f32,
+    value: f32,
+    visits: u32,
+    action: Option<ChessMove>,
+    children: Option<Vec<usize>>,
+    parent: Option<usize>,
+}
+
+#[pyclass(name = "MCTS")]
+pub struct MCTS {
+    c_puct: f32,
+    dirichlet_epsilon: f32,
+    dirichlet_alpha: f32,
+}
+
+#[pymethods]
+impl MCTS {
+    #[new]
+    #[pyo3(signature = (c_puct = 1.41, dirichlet_epsilon = 0.3, dirichlet_alpha = 0.25))]
+    pub fn new(c_puct: f32, dirichlet_epsilon: f32, dirichlet_alpha: f32) -> Self {
+        Self {
+            c_puct,
+            dirichlet_epsilon,
+            dirichlet_alpha,
+        }
+    }
+
+    pub fn search(
+        &self,
+        py: Python,
+        boards: &PyList,
+        num_sims: u32,
+        nn_evaluator: PyObject,
+    ) -> PyResult<PyObject> {
+        let batch_size = boards.len();
+
+        let mut trees: Vec<Vec<Node>> = (0..batch_size)
+            .map(|i| {
+                let board: PyRef<PyChessBoard> = boards.get_item(i)?.extract()?;
+                let root = Node {
+                    state: board.deref().clone(),
+                    player: board.turn(),
+                    prior: 0.0,
+                    value: 0.0,
+                    visits: 0,
+                    action: None,
+                    children: None,
+                    parent: None,
+                };
+                let mut tree_for_board = Vec::with_capacity((num_sims as f32 * 1.1) as usize);
+                tree_for_board.push(root);
+                Ok(tree_for_board)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+
+        self.batch_process(py, &mut trees, &nn_evaluator, true)?;
+
+        for _ in 1..num_sims {
+            self.batch_process(py, &mut trees, &nn_evaluator, false)?;
+        }
+
+        let final_policies: Vec<Vec<f32>> = trees
+            .par_iter()
+            .map(|tree| {
+                let mut policy = vec![0.0f32; POLICY_SIZE];
+                let root_node = &tree[0];
+                if let Some(children_indices) = &root_node.children {
+                    let total_visits: u32 =
+                        children_indices.iter().map(|&idx| tree[idx].visits).sum();
+
+                    if total_visits > 0 {
+                        for &child_idx in children_indices {
+                            let child_node = &tree[child_idx];
+                            let move_idx =
+                                move_to_index(&child_node.action.unwrap(), root_node.player);
+                            policy[move_idx] = child_node.visits as f32 / total_visits as f32;
+                        }
+                    }
+                }
+                policy
+            })
+            .collect();
+
+        let final_policies_flat: Vec<f32> = final_policies.into_iter().flatten().collect();
+        let py_array = final_policies_flat
+            .to_pyarray(py)
+            .reshape([batch_size, POLICY_SIZE])?;
+        Ok(py_array.to_object(py))
+    }
+}
+
+impl MCTS {
+    fn batch_process(
+        &self,
+        py: Python,
+        trees: &mut Vec<Vec<Node>>,
+        nn_evaluator: &PyObject,
+        add_dirichlet_noise: bool,
+    ) -> PyResult<()> {
+        let selections: Vec<(usize, usize)> = trees
+            .par_iter()
+            .enumerate()
+            .map(|(tree_idx, tree)| {
+                let leaf_idx = self.selection(tree);
+                (tree_idx, leaf_idx)
+            })
+            .collect();
+
+        let mut nn_batch: Vec<(usize, usize)> = Vec::new();
+        let mut terminal_nodes: Vec<(usize, usize)> = Vec::new();
+
+        for &(tree_idx, leaf_idx) in &selections {
+            if trees[tree_idx][leaf_idx].state.get_game_status() == GameStatus::Ongoing {
+                nn_batch.push((tree_idx, leaf_idx));
+            } else {
+                terminal_nodes.push((tree_idx, leaf_idx));
+            }
+        }
+
+        for (tree_idx, leaf_idx) in terminal_nodes {
+            let reward = self.to_reward(trees[tree_idx][leaf_idx].state.get_game_status());
+            self.backpropagation(&mut trees[tree_idx], leaf_idx, reward);
+        }
+
+        if !nn_batch.is_empty() {
+            let flat_states = self.prepare_nn_batch(&nn_batch, trees);
+            let (policies, values) =
+                self.nnet_predict(py, nn_evaluator, nn_batch.len(), &flat_states)?;
+
+            // OPTIMIZED: Use a flat policies vec to reduce allocations
+            let mut expansion_data: Vec<Option<(&[f32], f32, usize)>> = vec![None; trees.len()];
+            for (i, (tree_idx, leaf_idx)) in nn_batch.into_iter().enumerate() {
+                let policy_slice = &policies[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
+                expansion_data[tree_idx] = Some((policy_slice, values[i], leaf_idx));
+            }
+
+            trees.par_iter_mut().zip(expansion_data).try_for_each(
+                |(tree, data_opt)| -> PyResult<()> {
+                    if let Some((policy, value, leaf_idx)) = data_opt {
+                        self.expansion(tree, leaf_idx, policy, add_dirichlet_noise)?;
+                        self.backpropagation(tree, leaf_idx, value);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// OPTIMIZED: Flattens the new 3D array from to_feature_planes
+    fn prepare_nn_batch(&self, nn_batch: &[(usize, usize)], trees: &[Vec<Node>]) -> Vec<f32> {
+        let total_floats = nn_batch.len() * NUM_INPUT_PLANES * BOARD_SIZE;
+        let mut flat_states = Vec::with_capacity(total_floats);
+        for &(tree_idx, leaf_idx) in nn_batch {
+            let planes = trees[tree_idx][leaf_idx].state.to_feature_planes();
+            for p in 0..NUM_INPUT_PLANES {
+                for r in 0..8 {
+                    flat_states.extend_from_slice(&planes[p][r]);
+                }
+            }
+        }
+        flat_states
+    }
+
+    fn selection(&self, tree: &[Node]) -> usize {
+        let mut current_idx = 0;
+        while let Some(children) = &tree[current_idx].children {
+            if children.is_empty() {
+                break;
+            }
+            current_idx = self.get_best_child(tree, current_idx);
+        }
+        current_idx
+    }
+
+    fn expansion(
+        &self,
+        tree: &mut Vec<Node>,
+        leaf_idx: usize,
+        policy: &[f32],
+        add_dirichlet_noise: bool,
+    ) -> PyResult<()> {
+        let legal_moves = tree[leaf_idx].state.get_legal_moves_chess_move();
+        let mut legal_move_probs = Vec::new();
+        let mut sum_legal_probs = 0.0;
+
+        for mv in &legal_moves {
+            let move_idx = move_to_index(mv, tree[leaf_idx].player);
+            let prob = policy[move_idx];
+            legal_move_probs.push(prob);
+            sum_legal_probs += prob;
+        }
+
+        if sum_legal_probs > 0.0 {
+            for p in &mut legal_move_probs {
+                *p /= sum_legal_probs;
+            }
+        }
+
+        if add_dirichlet_noise && legal_moves.len() > 1 {
+            let dirichlet =
+                Dirichlet::new_with_size(self.dirichlet_alpha, legal_moves.len()).unwrap();
+            let samples = dirichlet.sample(&mut thread_rng());
+            for (j, p) in legal_move_probs.iter_mut().enumerate() {
+                *p = (1.0 - self.dirichlet_epsilon) * (*p) + self.dirichlet_epsilon * samples[j];
+            }
+        }
+
+        let mut children_indices = Vec::with_capacity(legal_moves.len());
+        let parent_player = tree[leaf_idx].player;
+        for (j, mv) in legal_moves.into_iter().enumerate() {
+            let prior = legal_move_probs[j];
+            let new_state = tree[leaf_idx].state.make_chess_move(mv);
+            let child_node = Node {
+                state: new_state,
+                player: parent_player.opponent(),
+                prior,
+                value: 0.0,
+                visits: 0,
+                action: Some(mv),
+                children: None,
+                parent: Some(leaf_idx),
+            };
+            let new_node_idx = tree.len();
+            tree.push(child_node);
+            children_indices.push(new_node_idx);
+        }
+        tree[leaf_idx].children = Some(children_indices);
+        Ok(())
+    }
+
+    fn backpropagation(&self, tree: &mut Vec<Node>, start_node_idx: usize, value: f32) {
+        let mut current_opt_idx = Some(start_node_idx);
+        let mut current_value = value;
+        while let Some(current_idx) = current_opt_idx {
+            let node = &mut tree[current_idx];
+            node.visits += 1;
+            node.value += current_value;
+            current_value *= -1.0;
+            current_opt_idx = node.parent;
+        }
+    }
+
+    fn ucts_score(&self, child: &Node, parent: &Node) -> f32 {
+        let parent_visit_count = parent.visits;
+        let q_value = if child.visits > 0 {
+            -child.value / child.visits as f32
+        } else {
+            0.0
+        };
+        let exploration_bonus = self.c_puct * child.prior * (parent_visit_count as f32).sqrt()
+            / (child.visits + 1) as f32;
+        q_value + exploration_bonus
+    }
+
+    fn get_best_child(&self, tree: &[Node], parent_idx: usize) -> usize {
+        let parent_node = &tree[parent_idx];
+        *parent_node
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .max_by(|&&a, &&b| {
+                let a_score = self.ucts_score(&tree[a], parent_node);
+                let b_score = self.ucts_score(&tree[b], parent_node);
+                a_score.partial_cmp(&b_score).unwrap()
+            })
+            .unwrap()
+    }
+
+    /// OPTIMIZED: Returns a flat Vec<f32> for policies to reduce allocations
+    fn nnet_predict(
+        &self,
+        py: Python,
+        nn_evaluator: &PyObject,
+        batch_size: usize,
+        flat_planes: &[f32],
+    ) -> PyResult<(Vec<f32>, Vec<f32>)> {
+        let py_array = flat_planes.to_pyarray(py);
+        let reshaped_array = py_array.reshape([batch_size, NUM_INPUT_PLANES, 8, 8])?;
+        let result = nn_evaluator.call1(py, (reshaped_array,))?;
+        let result_tuple: &PyTuple = result.as_ref(py).downcast()?;
+
+        let policies_array: PyReadonlyArrayDyn<f32> = result_tuple.get_item(0)?.extract()?;
+        let values_array: PyReadonlyArrayDyn<f32> = result_tuple.get_item(1)?.extract()?;
+
+        let policies = policies_array.as_slice()?.to_vec();
+        let values = values_array.as_slice()?.to_vec();
+
+        Ok((policies, values))
+    }
+
+    fn to_reward(&self, status: GameStatus) -> f32 {
+        match status {
+            GameStatus::Stalemate | GameStatus::DrawByRule => 0.0,
+            GameStatus::Checkmate => -1.0,
+            GameStatus::Ongoing => {
+                panic!("Game is ongoing, to_reward should only be called with a terminal state")
+            }
+        }
+    }
+}
