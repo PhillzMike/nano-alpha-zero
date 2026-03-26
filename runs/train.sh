@@ -23,5 +23,7 @@ cd ..
 python -m nano_alpha_zero.training_manager \
     --duration 300 \
     --num-actors 2 \
-    --num-filters 64
+    --num-filters 64 \
+    --batch-size 1024 \
+    --save-every 200
     

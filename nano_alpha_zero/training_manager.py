@@ -1,5 +1,7 @@
+import math
 import argparse
 import wandb
+from collections import Counter
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -18,7 +20,7 @@ import io
 
 from .neural_network import AlphaZeroNet, NUM_INPUT_PLANES
 from .checkpoint_manager import save_checkpoint, load_checkpoint, find_latest_step
-from rust_mcts_core_py import MCTS, ChessBoard, GameStatus, POLICY_SIZE, get_move_uci_from_index, IS_DEBUG_BUILD
+from rust_mcts_core_py import MCTS, ChessBoard, GameStatus, Player, POLICY_SIZE, get_move_uci_from_index, IS_DEBUG_BUILD
 
 def print_banner():
     banner = """
@@ -49,8 +51,8 @@ DEFAULT_CONFIG = {
     "run": "dummy",
     "num_actors": 1,
     "games_per_actor": 512,
-    "replay_buffer_size": 50000,
-    "training_batch_size": 256,
+    "replay_buffer_size": 200000,
+    "training_batch_size": 1024,
     'min_batch_size': 10000,
     "mcts_simulations": 50,
     "temperature": 1.0,
@@ -61,7 +63,7 @@ DEFAULT_CONFIG = {
     "model_save_interval": 50,
     "log_every": 1,
 
-    "queue_max_size": 40000, 
+    "queue_max_size": 200000, 
     "c_puct": 4.0,
     "dirichlet_epsilon": 0.25,
     "dirichlet_alpha": 0.3,
@@ -134,13 +136,7 @@ class NNEvaluator:
         self.model.eval()
         self.use_amp_inference = (device.type == 'cuda' and torch.cuda.is_bf16_supported())
         
-        # Step 5.4: CUDA Graph Setup
-        self.use_cuda_graph = config.get("use_cuda_graph", True) and device.type == 'cuda'
-        self.graph_captured = False
-        self.static_input = None
-        self.static_policy = None
-        self.static_value = None
-        self.graph = None
+
 
     def __call__(self, board_features_batch):
         current_batch_size = board_features_batch.shape[0]
@@ -154,35 +150,10 @@ class NNEvaluator:
         tensor_batch = self.moveToGpu(tensor_batch)
         tensor_batch = tensor_batch.to(torch.bfloat16)
 
-        if self.use_cuda_graph:
-            if not self.graph_captured:
-                # Capture the graph
-                self.static_input = torch.zeros_like(tensor_batch)
-                self.graph = torch.cuda.CUDAGraph()
-                
-                with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_amp_inference):
-                    # Warmup
-                    s = torch.cuda.Stream()
-                    s.wait_stream(torch.cuda.current_stream())
-                    with torch.cuda.stream(s):
-                        for _ in range(3):
-                            self.model(self.static_input, output_policy_in_prob=True)
-                    torch.cuda.current_stream().wait_stream(s)
-                    
-                    # Capture
-                    with torch.cuda.graph(self.graph):
-                        self.static_policy, self.static_value = self.model(self.static_input, output_policy_in_prob=True)
-                self.graph_captured = True
-
-            self.static_input.copy_(tensor_batch)
-            self.graph.replay()
-            policy = self.static_policy[:current_batch_size].clone()
-            value = self.static_value[:current_batch_size].clone()
-        else:
-            with torch.no_grad(), torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_amp_inference):
-                policy, value = self.model(tensor_batch, output_policy_in_prob=True)
-                policy = policy[:current_batch_size]
-                value = value[:current_batch_size]
+        with torch.no_grad(), torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_amp_inference):
+            policy, value = self.model(tensor_batch, output_policy_in_prob=True)
+            policy = policy[:current_batch_size]
+            value = value[:current_batch_size]
 
         policy_async = self.moveToCpu(policy)
         value_async = self.moveToCpu(value)
@@ -209,6 +180,8 @@ def logging_process(log_queue, stop_event, config):
     total_checkmates = 0
     total_draws = 0
     game_lengths = []
+    white_first_moves = Counter()
+    black_first_moves = Counter()
 
     while not stop_event.is_set():
         try:
@@ -220,6 +193,10 @@ def logging_process(log_queue, stop_event, config):
                     total_draws += 1
                 if 'game_length' in msg:
                     game_lengths.append(msg['game_length'])
+                if 'white_first_move' in msg:
+                    white_first_moves[msg['white_first_move']] += 1
+                if 'black_first_move' in msg:
+                    black_first_moves[msg['black_first_move']] += 1
             elif msg['type'] == 'train_stats':
                 step = msg.get('step')
                 log_dict = msg.get('data', {})
@@ -231,6 +208,12 @@ def logging_process(log_queue, stop_event, config):
                     log_dict["game/max_length"] = max(game_lengths)
                     log_dict["game/min_length"] = min(game_lengths)
                     game_lengths = []
+                
+                # Log top 10 first moves for white and black
+                for move, count in white_first_moves.most_common(10):
+                    log_dict[f"opening/white_{move}"] = count
+                for move, count in black_first_moves.most_common(10):
+                    log_dict[f"opening/black_{move}"] = count
                 
                 if wandb_run:
                     wandb_run.log(log_dict, step=step)
@@ -267,6 +250,7 @@ def actor_process(process_id, device_id, data_queue, log_queue, stop_event, conf
     num_parallel_games = config["games_per_actor"]
     boards = [ChessBoard() for _ in range(num_parallel_games)]
     game_histories = [[] for _ in range(num_parallel_games)]
+    first_moves = [{} for _ in range(num_parallel_games)]  # Track first moves per game
     total_games_played_by_actor = 0
     mcts_search_calls = 0
 
@@ -315,6 +299,12 @@ def actor_process(process_id, device_id, data_queue, log_queue, stop_event, conf
 
             assert move_uci is not None, f"No legal move found for board: {current_board.fen()}"
             
+            # Track first moves
+            if current_board.move_count == 0:
+                first_moves[i]['white'] = move_uci
+            elif current_board.move_count == 1:
+                first_moves[i]['black'] = move_uci
+
             new_board = current_board.make_move(move_uci)
             boards[i] = new_board
             
@@ -328,13 +318,20 @@ def actor_process(process_id, device_id, data_queue, log_queue, stop_event, conf
                     'type': 'game_result', 
                     'checkmate': status == GameStatus.Checkmate,
                     'actor_id': process_id,
-                    'game_length': len(game_histories[i])
+                    'game_length': len(game_histories[i]),
+                    'white_first_move': first_moves[i].get('white', ''),
+                    'black_first_move': first_moves[i].get('black', ''),
                 })
                 if status == GameStatus.Checkmate:
                     terminal_value = 1.0
                 else:
-                    draw_penalty = config.get("draw_penalty", 0.0)
-                    terminal_value = -draw_penalty
+                    # Material heuristic for drawn games to bootstrap value network
+                    mat_adv = new_board.get_material_advantage()
+                    # Orient from perspective of the player who just moved
+                    # After make_move, it's the opponent's turn, so negate if White to move
+                    score = mat_adv if new_board.turn == Player.Black else -mat_adv
+                    # Scale into (-0.5, 0.5) range; checkmate (1.0) stays strictly dominant
+                    terminal_value = max(-0.5, min(0.5, math.tanh(score / 10.0)))
                 
                 current_value = terminal_value
                 for board_state, pol in reversed(game_histories[i]):
@@ -343,6 +340,7 @@ def actor_process(process_id, device_id, data_queue, log_queue, stop_event, conf
                 
                 boards[i] = ChessBoard()
                 game_histories[i] = []
+                first_moves[i] = {}
 
     data_queue.cancel_join_thread()
     log_queue.cancel_join_thread()
@@ -459,8 +457,8 @@ def trainer_process(data_queue, log_queue, stop_event, config):
 
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
                     pred_policy_logits, pred_value = net(state_batch)
-                    # Use KL Divergence for better numerical stability
-                    policy_loss = F.kl_div(pred_policy_logits, policy_batch, reduction='batchmean')
+                    # Cross-entropy: -(target * log_pred).sum() — handles zero targets safely
+                    policy_loss = -(policy_batch * pred_policy_logits).sum(dim=1).mean()
                     value_loss = F.mse_loss(pred_value, value_batch)
                     total_loss = policy_loss + value_loss
 
@@ -485,7 +483,7 @@ def trainer_process(data_queue, log_queue, stop_event, config):
                         policy_probs = torch.exp(pred_policy_logits)
                         entropy = -(policy_probs * pred_policy_logits).sum(dim=1).mean()
                         
-                    print(f"step {step:06d} | loss: {total_loss.item():.4f} | policy_loss: {policy_loss.item():.4f} | value_loss: {value_loss.item():.4f} | entropy: {entropy.item():.2f} | samples/sec: {samples_per_sec:.2f}")
+                    # print(f"step {step:06d} | loss: {total_loss.item():.4f} | policy_loss: {policy_loss.item():.4f} | value_loss: {value_loss.item():.4f} | entropy: {entropy.item():.2f} | samples/sec: {samples_per_sec:.2f}")
                     
                     log_queue.put({
                         'type': 'train_stats',
@@ -525,8 +523,6 @@ def trainer_process(data_queue, log_queue, stop_event, config):
 
             samples_collected_since_last_train %= batch_size
             time_last_train = time.time()
-        else:
-            time.sleep(0.01)
 
     print(f"\n[Trainer] Shutdown signal received. Saving final state at step {step}...")
     if not config.get("profile", False):
@@ -696,7 +692,7 @@ if __name__ == "__main__":
     parser.add_argument("--no-wandb", action="store_true", help="Disable WandB logging")
     parser.add_argument("--duration", type=int, default=3600, help="Training duration in seconds")
     parser.add_argument("--checkpoint-dir", type=str, default="./checkpoints/", help="Dir to save checkpoints")
-    parser.add_argument("--log-every", type=int, default=100, help="Steps between logging")
+    parser.add_argument("--log-every", type=int, default=1, help="Steps between logging")
     parser.add_argument("--save-every", type=int, dest="model_save_interval", default=500, help="Steps between checkpoints")
     parser.add_argument("--no-save-replay", action="store_false", dest="save_replay_buffer", help="Disable saving the replay buffer")
     parser.add_argument("--profile", action="store_true", help="Enable profiling (disables checkpoints)")
@@ -706,7 +702,7 @@ if __name__ == "__main__":
     parser.add_argument("--games-per-actor", type=int, default=512, help="Parallel games per actor")
     parser.add_argument("--batch-size", type=int, dest="training_batch_size", default=256, help="Training batch size")
     parser.add_argument("--min-batch-size", type=int, dest="min_batch_size", default=10000, help="Minimum buffer size before training starts")
-    parser.add_argument("--lr", type=float, default=2e-4, help="Learning rate")
+    parser.add_argument("--lr", type=float, default=8e-4, help="Learning rate")
     
     # Optimization & Algorithm
     parser.add_argument("--train-ratio", type=float, default=1.0, help="Ratio of training updates to collected samples")
@@ -722,7 +718,6 @@ if __name__ == "__main__":
     parser.add_argument("--dirichlet-alpha", type=float, default=0.3, help="Dirichlet noise alpha")
     parser.add_argument("--c-visit", type=float, default=50.0, help="Gumbel c_visit parameter")
     parser.add_argument("--c-scale", type=float, default=1.0, help="Gumbel c_scale parameter")
-    parser.add_argument("--no-cuda-graph", action="store_false", dest="use_cuda_graph", help="Disable CUDA graphs")
 
     # Network Architecture
     parser.add_argument("--num-res-blocks", type=int, dest="num_residual_blocks", default=10, help="Number of residual blocks")

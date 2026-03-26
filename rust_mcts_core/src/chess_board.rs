@@ -146,6 +146,23 @@ impl PyChessBoard {
         })
     }
 
+    pub fn get_material_advantage(&self) -> i32 {
+        let piece_values = [
+            (Piece::Pawn, 1),
+            (Piece::Knight, 3),
+            (Piece::Bishop, 3),
+            (Piece::Rook, 5),
+            (Piece::Queen, 9),
+        ];
+        let mut score: i32 = 0;
+        for (piece, value) in piece_values {
+            let white = (self.board.pieces(piece) & self.board.color_combined(Color::White)).popcnt() as i32;
+            let black = (self.board.pieces(piece) & self.board.color_combined(Color::Black)).popcnt() as i32;
+            score += (white - black) * value;
+        }
+        score
+    }
+
     pub fn get_legal_moves(&self) -> Vec<String> {
         MoveGen::new_legal(&self.board)
             .map(|move_| move_.to_string())
