@@ -275,6 +275,9 @@ def actor_process(process_id, device_id, data_queue, log_queue, stop_event, conf
                 })
                 if status == GameStatus.Checkmate:
                     terminal_value = 1.0
+                else:
+                    draw_penalty = config.get("draw_penalty", 0.0)
+                    terminal_value = -draw_penalty
                 
                 current_value = terminal_value
                 for board_state, pol in reversed(game_histories[i]):
@@ -311,6 +314,7 @@ def trainer_process(data_queue, log_queue, stop_event, config):
 
     replay_buffer = NumpyReplayBuffer(capacity=config["replay_buffer_size"])
     step = 0
+    total_training_time = 0
 
     latest_step = find_latest_step(checkpoint_dir)
     if latest_step is not None:
@@ -321,7 +325,8 @@ def trainer_process(data_queue, log_queue, stop_event, config):
             if optimizer_state:
                 optimizer.load_state_dict(optimizer_state)
             step = latest_step
-            print(f"[Trainer] Loaded model and optimizer state from step {step}.")
+            total_training_time = metadata.get("total_training_time", 0)
+            print(f"[Trainer] Loaded model and optimizer state from step {step}. Total training time: {total_training_time:.2f}s")
 
             if os.path.exists(replay_buffer_path):
                 with open(replay_buffer_path, 'rb') as f:
@@ -346,10 +351,9 @@ def trainer_process(data_queue, log_queue, stop_event, config):
     training_started = False
     
     samples_collected_since_last_train = 0
-    total_training_time = 0
+    time_last_train = time.time()
 
     while not stop_event.is_set():
-        t0 = time.time()
         new_samples = 0
         while True:
             try:
@@ -363,6 +367,7 @@ def trainer_process(data_queue, log_queue, stop_event, config):
             if len(replay_buffer) >= min_batch_size:
                 print("[Trainer] Minimum buffer size reached. Starting training.")
                 training_started = True
+                time_last_train = time.time() # Reset timer when training actually starts
             else:
                 time.sleep(1)
                 continue
@@ -370,9 +375,15 @@ def trainer_process(data_queue, log_queue, stop_event, config):
         samples_collected_since_last_train += new_samples
 
         if samples_collected_since_last_train >= batch_size:
-            num_updates = (samples_collected_since_last_train // batch_size) * 10
+            target_ratio = config.get("train_ratio", 1.0)
+            num_updates = int(samples_collected_since_last_train * target_ratio // batch_size)
+            num_updates = max(1, num_updates)
+
+            train_dt = time.time() - time_last_train
+            samples_per_sec = samples_collected_since_last_train / train_dt if train_dt > 0 else 0
 
             for i in range(num_updates):
+                update_t0 = time.time() # Bug 3: local timer for each update
                 samples = replay_buffer.sample(batch_size)
                 fen_states, move_counts, policies, values = zip(*samples)
 
@@ -393,16 +404,15 @@ def trainer_process(data_queue, log_queue, stop_event, config):
                     total_loss = policy_loss + value_loss
 
                 total_loss.backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=config.get("grad_clip", 1.0))
                 optimizer.step()
                 step += 1
 
-                dt = time.time() - t0
+                dt = time.time() - update_t0
                 total_training_time += dt
-                t0 = time.time()
 
                 if step % config["log_every"] == 0:
-                    games_per_sec = samples_collected_since_last_train / dt if dt > 0 else 0
-                    print(f"step {step:06d} | loss: {total_loss.item():.4f} | policy_loss: {policy_loss.item():.4f} | value_loss: {value_loss.item():.4f} | dt: {dt*1000:.2f}ms | games/sec: {games_per_sec:.2f}")
+                    print(f"step {step:06d} | loss: {total_loss.item():.4f} | policy_loss: {policy_loss.item():.4f} | value_loss: {value_loss.item():.4f} | update_dt: {dt*1000:.2f}ms | samples/sec: {samples_per_sec:.2f}")
                     
                     log_queue.put({
                         'type': 'train_stats',
@@ -414,7 +424,8 @@ def trainer_process(data_queue, log_queue, stop_event, config):
                             "buffer/size": len(replay_buffer),
                             "buffer/queue": data_queue.qsize(),
                             "train/lr": optimizer.param_groups[0]['lr'],
-                            "stats/games_per_sec": games_per_sec,
+                            "stats/samples_per_sec": samples_per_sec,
+                            "stats/total_training_time": total_training_time,
                         }
                     })
 
@@ -427,6 +438,7 @@ def trainer_process(data_queue, log_queue, stop_event, config):
                     save_checkpoint(checkpoint_dir, step, net.state_dict(), optimizer.state_dict(), metadata)
 
             samples_collected_since_last_train %= batch_size
+            time_last_train = time.time()
         else:
             time.sleep(0.01)
 
