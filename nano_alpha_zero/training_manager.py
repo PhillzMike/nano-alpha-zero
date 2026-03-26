@@ -64,6 +64,11 @@ DEFAULT_CONFIG = {
     "num_residual_blocks": 10,
     "num_filters": 256,
     "duration": 3600,
+    
+    # Gumbel MCTS Params
+    "use_gumbel": True,
+    "c_visit": 50.0,
+    "c_scale": 1.0,
 }
 
 PADDING_FEN = "8/k7/8/K7/8/8/8/8 w - - 0 1"
@@ -96,11 +101,21 @@ class NumpyReplayBuffer:
         self.size = min(self.size + 1, self.capacity)
 
     def sample(self, batch_size: int):
-        """Samples a batch using np.random.randint (with replacement)."""
-        # Generate random indices from 0 to the current size of the buffer.
-        indices = np.random.randint(0, self.size, size=batch_size)
-        # Fancy indexing is extremely fast
-        return self.buffer[indices]
+        """Samples a batch with recency-based weighting."""
+        if self.size == 0:
+            return np.array([])
+        
+        # Step 4.4: Simple recency weighting. 
+        # Since it's a circular buffer, the most recent samples are near self.position-1
+        # We'll use a linear weighting based on distance from self.position
+        indices = np.arange(self.size)
+        # Distance from the 'newest' element
+        dist = (self.position - 1 - indices) % self.size
+        weights = np.exp(-dist / self.capacity * 5.0) # Decay constant of 0.2 buffer size
+        weights /= weights.sum()
+        
+        selected_indices = np.random.choice(self.size, size=batch_size, p=weights, replace=True)
+        return self.buffer[selected_indices]
 
     def __len__(self):
         return self.size
@@ -113,33 +128,55 @@ class NNEvaluator:
         self.max_batch_size = config["games_per_actor"]
         self.model.eval()
         self.use_amp_inference = (device.type == 'cuda' and torch.cuda.is_bf16_supported())
+        
+        # Step 5.4: CUDA Graph Setup
+        self.use_cuda_graph = config.get("use_cuda_graph", True) and device.type == 'cuda'
+        self.graph_captured = False
+        self.static_input = None
+        self.static_policy = None
+        self.static_value = None
+        self.graph = None
 
     def __call__(self, board_features_batch):
         current_batch_size = board_features_batch.shape[0]
 
         if current_batch_size < self.max_batch_size:
-            # 1. Create the final, full-sized array directly
             padded_batch = np.zeros((self.max_batch_size, *board_features_batch.shape[1:]), dtype=board_features_batch.dtype)
-            
-            # 2. Copy the existing data into the new array
             padded_batch[:current_batch_size] = board_features_batch
-            
-            # 3. Overwrite the variable for the rest of the function
             board_features_batch = padded_batch
 
         tensor_batch = torch.from_numpy(board_features_batch)
         tensor_batch = self.moveToGpu(tensor_batch)
         tensor_batch = tensor_batch.to(torch.bfloat16)
 
-        with torch.no_grad(), torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_amp_inference):
-            policy_logits, value = self.model(tensor_batch, output_policy_in_prob=True)
-        
+        if self.use_cuda_graph:
+            if not self.graph_captured:
+                # Capture the graph
+                self.static_input = torch.zeros_like(tensor_batch)
+                self.graph = torch.cuda.CUDAGraph()
+                
+                # Warmup
+                s = torch.cuda.Stream()
+                s.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(s):
+                    for _ in range(3):
+                        self.model(self.static_input)
+                torch.cuda.current_stream().wait_stream(s)
+                
+                # Capture
+                with torch.cuda.graph(self.graph):
+                    self.static_policy, self.static_value = self.model(self.static_input, output_policy_in_prob=True)
+                self.graph_captured = True
 
-        policy_logits = policy_logits[:current_batch_size]
-        value = value[:current_batch_size]
-
-        policy = policy_logits
-
+            self.static_input.copy_(tensor_batch)
+            self.graph.replay()
+            policy = self.static_policy[:current_batch_size].clone()
+            value = self.static_value[:current_batch_size].clone()
+        else:
+            with torch.no_grad(), torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_amp_inference):
+                policy, value = self.model(tensor_batch, output_policy_in_prob=True)
+                policy = policy[:current_batch_size]
+                value = value[:current_batch_size]
 
         policy_async = self.moveToCpu(policy)
         value_async = self.moveToCpu(value)
@@ -212,7 +249,14 @@ def actor_process(process_id, device_id, data_queue, log_queue, stop_event, conf
     if device.type == 'cuda':
         net = torch.compile(net, mode='max-autotune', fullgraph=True)
 
-    mcts = MCTS(**config["mcts_params"])
+    mcts = MCTS(
+        c_puct=config["mcts_params"]["c_puct"],
+        dirichlet_epsilon=config["mcts_params"]["dirichlet_epsilon"],
+        dirichlet_alpha=config["mcts_params"]["dirichlet_alpha"],
+        use_gumbel=config.get("use_gumbel", False),
+        c_visit=config.get("c_visit", 50.0),
+        c_scale=config.get("c_scale", 1.0)
+    )
     
     num_parallel_games = config["games_per_actor"]
     boards = [ChessBoard() for _ in range(num_parallel_games)]
@@ -255,7 +299,14 @@ def actor_process(process_id, device_id, data_queue, log_queue, stop_event, conf
             
             game_histories[i].append([current_board, policy])
 
-            move_uci = select_move(policy, current_board, config)
+            # Step 3.4: Opening Randomization (First N moves)
+            num_random_moves = config.get("opening_random_moves", 0)
+            if num_random_moves > 0 and current_board.move_count < num_random_moves:
+                legal_moves = current_board.get_legal_moves()
+                move_uci = np.random.choice(legal_moves)
+            else:
+                move_uci = select_move(policy, current_board, config)
+
             assert move_uci is not None, f"No legal move found for board: {current_board.fen()}"
             
             new_board = current_board.make_move(move_uci)
@@ -399,9 +450,17 @@ def trainer_process(data_queue, log_queue, stop_event, config):
 
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
                     pred_policy_logits, pred_value = net(state_batch)
-                    policy_loss = -torch.sum(policy_batch * pred_policy_logits) / batch_size
-                    value_loss = nn.MSELoss()(pred_value, value_batch)
+                    # Use KL Divergence for better numerical stability
+                    policy_loss = F.kl_div(pred_policy_logits, policy_batch, reduction='batchmean')
+                    value_loss = F.mse_loss(pred_value, value_batch)
                     total_loss = policy_loss + value_loss
+
+                # Step 4.2: Learning Rate Warmup
+                warmup_steps = config.get("warmup_steps", 1000)
+                if step < warmup_steps:
+                    lr_scale = min(1.0, (step + 1) / warmup_steps)
+                    for pg in optimizer.param_groups:
+                        pg['lr'] = config.get("lr", 2e-4) * lr_scale
 
                 total_loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=config.get("grad_clip", 1.0))
@@ -412,7 +471,12 @@ def trainer_process(data_queue, log_queue, stop_event, config):
                 total_training_time += dt
 
                 if step % config["log_every"] == 0:
-                    print(f"step {step:06d} | loss: {total_loss.item():.4f} | policy_loss: {policy_loss.item():.4f} | value_loss: {value_loss.item():.4f} | update_dt: {dt*1000:.2f}ms | samples/sec: {samples_per_sec:.2f}")
+                    # Phase 6: Calculate additional stats for logging
+                    with torch.no_grad():
+                        policy_probs = torch.exp(pred_policy_logits)
+                        entropy = -(policy_probs * pred_policy_logits).sum(dim=1).mean()
+                        
+                    print(f"step {step:06d} | loss: {total_loss.item():.4f} | policy_loss: {policy_loss.item():.4f} | value_loss: {value_loss.item():.4f} | entropy: {entropy.item():.2f} | samples/sec: {samples_per_sec:.2f}")
                     
                     log_queue.put({
                         'type': 'train_stats',
@@ -421,6 +485,10 @@ def trainer_process(data_queue, log_queue, stop_event, config):
                             "loss/total": total_loss.item(),
                             "loss/policy": policy_loss.item(),
                             "loss/value": value_loss.item(),
+                            "loss/entropy": entropy.item(),
+                            "value/mean_pred": pred_value.mean().item(),
+                            "value/std_pred": pred_value.std().item(),
+                            "value/mean_target": value_batch.mean().item(),
                             "buffer/size": len(replay_buffer),
                             "buffer/queue": data_queue.qsize(),
                             "train/lr": optimizer.param_groups[0]['lr'],

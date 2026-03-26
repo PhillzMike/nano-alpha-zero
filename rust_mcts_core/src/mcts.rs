@@ -13,6 +13,7 @@ pub struct Node {
     state: PyChessBoard,
     player: Player,
     prior: f32,
+    gumbel_noise: f32, // Added for Gumbel MCTS
     value: f32,
     visits: u32,
     action: Option<ChessMove>,
@@ -25,17 +26,31 @@ pub struct MCTS {
     c_puct: f32,
     dirichlet_epsilon: f32,
     dirichlet_alpha: f32,
+    // Gumbel MCTS params
+    pub use_gumbel: bool,
+    pub c_visit: f32,
+    pub c_scale: f32,
 }
 
 #[pymethods]
 impl MCTS {
     #[new]
-    #[pyo3(signature = (c_puct = 1.41, dirichlet_epsilon = 0.3, dirichlet_alpha = 0.25))]
-    pub fn new(c_puct: f32, dirichlet_epsilon: f32, dirichlet_alpha: f32) -> Self {
+    #[pyo3(signature = (c_puct = 1.41, dirichlet_epsilon = 0.3, dirichlet_alpha = 0.25, use_gumbel = false, c_visit = 50.0, c_scale = 1.0))]
+    pub fn new(
+        c_puct: f32,
+        dirichlet_epsilon: f32,
+        dirichlet_alpha: f32,
+        use_gumbel: bool,
+        c_visit: f32,
+        c_scale: f32,
+    ) -> Self {
         Self {
             c_puct,
             dirichlet_epsilon,
             dirichlet_alpha,
+            use_gumbel,
+            c_visit,
+            c_scale,
         }
     }
 
@@ -55,6 +70,7 @@ impl MCTS {
                     state: board.deref().clone(),
                     player: board.turn(),
                     prior: 0.0,
+                    gumbel_noise: 0.0,
                     value: 0.0,
                     visits: 0,
                     action: None,
@@ -79,15 +95,40 @@ impl MCTS {
                 let mut policy = vec![0.0f32; POLICY_SIZE];
                 let root_node = &tree[0];
                 if let Some(children_indices) = &root_node.children {
-                    let total_visits: u32 =
-                        children_indices.iter().map(|&idx| tree[idx].visits).sum();
+                    if self.use_gumbel {
+                        // Gumbel improved policy target: softmax(log_pi + g + q_completed)
+                        let mut scores = Vec::new();
+                        let mut move_indices = Vec::new();
+                        let sigma = self.gumbel_sigma(root_node.visits);
 
-                    if total_visits > 0 {
                         for &child_idx in children_indices {
-                            let child_node = &tree[child_idx];
-                            let move_idx =
-                                move_to_index(&child_node.action.unwrap(), root_node.player);
-                            policy[move_idx] = child_node.visits as f32 / total_visits as f32;
+                            let child = &tree[child_idx];
+                            let q = self.get_q_completed(child, root_node.value / root_node.visits.max(1) as f32);
+                            let log_pi = child.prior.ln().max(-20.0);
+                            scores.push(log_pi + child.gumbel_noise + sigma * q);
+                            move_indices.push(move_to_index(&child.action.unwrap(), root_node.player));
+                        }
+
+                        let max_score = scores.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+                        let mut sum_exp = 0.0;
+                        for &s in &scores {
+                            sum_exp += (s - max_score).exp();
+                        }
+
+                        for (i, &move_idx) in move_indices.iter().enumerate() {
+                            policy[move_idx] = ((scores[i] - max_score).exp() / sum_exp);
+                        }
+                    } else {
+                        let total_visits: u32 =
+                            children_indices.iter().map(|&idx| tree[idx].visits).sum();
+
+                        if total_visits > 0 {
+                            for &child_idx in children_indices {
+                                let child_node = &tree[child_idx];
+                                let move_idx =
+                                    move_to_index(&child_node.action.unwrap(), root_node.player);
+                                policy[move_idx] = child_node.visits as f32 / total_visits as f32;
+                            }
                         }
                     }
                 }
@@ -211,7 +252,7 @@ impl MCTS {
             }
         }
 
-        if add_dirichlet_noise && legal_moves.len() > 1 {
+        if add_dirichlet_noise && !self.use_gumbel && legal_moves.len() > 1 {
             let dirichlet =
                 Dirichlet::new_with_size(self.dirichlet_alpha, legal_moves.len()).unwrap();
             let samples = dirichlet.sample(&mut thread_rng());
@@ -222,6 +263,20 @@ impl MCTS {
 
         let mut children_indices = Vec::with_capacity(legal_moves.len());
         let parent_player = tree[leaf_idx].player;
+        
+        // Gumbel noise sampling if at root
+        let mut gumbel_noises = Vec::new();
+        if self.use_gumbel && leaf_idx == 0 {
+            use rand_distr::Gumbel;
+            let gumbel = Gumbel::new(0.0, 1.0).unwrap();
+            let mut rng = thread_rng();
+            for _ in 0..legal_moves.len() {
+                gumbel_noises.push(gumbel.sample(&mut rng));
+            }
+        } else {
+            gumbel_noises = vec![0.0; legal_moves.len()];
+        }
+
         for (j, mv) in legal_moves.into_iter().enumerate() {
             let prior = legal_move_probs[j];
             let new_state = tree[leaf_idx].state.make_chess_move(mv);
@@ -229,6 +284,7 @@ impl MCTS {
                 state: new_state,
                 player: parent_player.opponent(),
                 prior,
+                gumbel_noise: gumbel_noises[j],
                 value: 0.0,
                 visits: 0,
                 action: Some(mv),
@@ -269,17 +325,53 @@ impl MCTS {
 
     fn get_best_child(&self, tree: &[Node], parent_idx: usize) -> usize {
         let parent_node = &tree[parent_idx];
-        *parent_node
-            .children
-            .as_ref()
-            .unwrap()
-            .iter()
-            .max_by(|&&a, &&b| {
+        let children = parent_node.children.as_ref().unwrap();
+
+        if self.use_gumbel {
+            // Gumbel root & interior selection
+            if parent_idx == 0 {
+                // Root: g + log_pi + q_completed
+                children.iter().max_by(|&&a, &&b| {
+                    let node_a = &tree[a];
+                    let node_b = &tree[b];
+                    let q_a = self.get_q_completed(node_a, parent_node.value / parent_node.visits.max(1) as f32);
+                    let q_b = self.get_q_completed(node_b, parent_node.value / parent_node.visits.max(1) as f32);
+                    let score_a = node_a.gumbel_noise + node_a.prior.ln().max(-20.0) + self.gumbel_sigma(parent_node.visits) * q_a;
+                    let score_b = node_b.gumbel_noise + node_b.prior.ln().max(-20.0) + self.gumbel_sigma(parent_node.visits) * q_b;
+                    score_a.partial_cmp(&score_b).unwrap()
+                }).unwrap().clone()
+            } else {
+                // Interior: q_completed + c * pi
+                let c = self.c_visit * ((parent_node.visits as f32 + self.c_scale + 1.0) / self.c_scale).ln();
+                children.iter().max_by(|&&a, &&b| {
+                    let node_a = &tree[a];
+                    let node_b = &tree[b];
+                    let q_a = self.get_q_completed(node_a, parent_node.value / parent_node.visits.max(1) as f32);
+                    let q_b = self.get_q_completed(node_b, parent_node.value / parent_node.visits.max(1) as f32);
+                    let score_a = q_a + c * node_a.prior;
+                    let score_b = q_b + c * node_b.prior;
+                    score_a.partial_cmp(&score_b).unwrap()
+                }).unwrap().clone()
+            }
+        } else {
+            *children.iter().max_by(|&&a, &&b| {
                 let a_score = self.ucts_score(&tree[a], parent_node);
                 let b_score = self.ucts_score(&tree[b], parent_node);
                 a_score.partial_cmp(&b_score).unwrap()
-            })
-            .unwrap()
+            }).unwrap()
+        }
+    }
+
+    fn gumbel_sigma(&self, n: u32) -> f32 {
+        self.c_visit * ((n as f32 + self.c_scale + 1.0) / self.c_scale).ln()
+    }
+
+    fn get_q_completed(&self, node: &Node, fallback_v: f32) -> f32 {
+        if node.visits > 0 {
+            -node.value / node.visits as f32
+        } else {
+            fallback_v
+        }
     }
 
     /// OPTIMIZED: Returns a flat Vec<f32> for policies to reduce allocations
