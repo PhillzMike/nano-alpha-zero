@@ -21,8 +21,8 @@ cd ..
 # Run the training script via the training_manager module
 # Pass through all arguments from the bash script (e.g. --run my_exp)
 python -m nano_alpha_zero.training_manager \
-    --duration 300 \
-    --num-actors 2 \
+    --duration 1000 \
+    --num-actors 8 \
     --num-filters 64 \
     --batch-size 1024 \
     --save-every 200

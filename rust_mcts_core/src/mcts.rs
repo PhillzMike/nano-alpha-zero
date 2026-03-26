@@ -104,7 +104,7 @@ impl MCTS {
                         for &child_idx in children_indices {
                             let child = &tree[child_idx];
                             let q = self.get_q_completed(child, root_node.value / root_node.visits.max(1) as f32);
-                            let log_pi = child.prior.ln().max(-20.0);
+                            let log_pi = child.prior.max(1e-8).ln();
                             scores.push(log_pi + child.gumbel_noise + sigma * q);
                             move_indices.push(move_to_index(&child.action.unwrap(), root_node.player));
                         }
@@ -271,7 +271,7 @@ impl MCTS {
             let gumbel = Gumbel::new(0.0, 1.0).unwrap();
             let mut rng = thread_rng();
             for _ in 0..legal_moves.len() {
-                gumbel_noises.push(gumbel.sample(&mut rng));
+                gumbel_noises.push((gumbel.sample(&mut rng) as f32).clamp(-20.0, 20.0));
             }
         } else {
             gumbel_noises = vec![0.0; legal_moves.len()];
@@ -336,9 +336,9 @@ impl MCTS {
                     let node_b = &tree[b];
                     let q_a = self.get_q_completed(node_a, parent_node.value / parent_node.visits.max(1) as f32);
                     let q_b = self.get_q_completed(node_b, parent_node.value / parent_node.visits.max(1) as f32);
-                    let score_a = node_a.gumbel_noise + node_a.prior.ln().max(-20.0) + self.gumbel_sigma(parent_node.visits) * q_a;
-                    let score_b = node_b.gumbel_noise + node_b.prior.ln().max(-20.0) + self.gumbel_sigma(parent_node.visits) * q_b;
-                    score_a.partial_cmp(&score_b).unwrap()
+                    let score_a = node_a.gumbel_noise + node_a.prior.max(1e-8).ln() + self.gumbel_sigma(parent_node.visits) * q_a;
+                    let score_b = node_b.gumbel_noise + node_b.prior.max(1e-8).ln() + self.gumbel_sigma(parent_node.visits) * q_b;
+                    score_a.total_cmp(&score_b)
                 }).unwrap().clone()
             } else {
                 // Interior: q_completed + c * pi
@@ -350,14 +350,14 @@ impl MCTS {
                     let q_b = self.get_q_completed(node_b, parent_node.value / parent_node.visits.max(1) as f32);
                     let score_a = q_a + c * node_a.prior;
                     let score_b = q_b + c * node_b.prior;
-                    score_a.partial_cmp(&score_b).unwrap()
+                    score_a.total_cmp(&score_b)
                 }).unwrap().clone()
             }
         } else {
             *children.iter().max_by(|&&a, &&b| {
                 let a_score = self.ucts_score(&tree[a], parent_node);
                 let b_score = self.ucts_score(&tree[b], parent_node);
-                a_score.partial_cmp(&b_score).unwrap()
+                a_score.total_cmp(&b_score)
             }).unwrap()
         }
     }
