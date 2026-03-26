@@ -34,13 +34,21 @@ pub struct PyChessBoard {
     pub board: Board,
     #[pyo3(get)]
     pub move_count: u16,
+    #[pyo3(get)]
+    pub halfmove_clock: u16,
+    pub position_history: Vec<u64>,
 }
 
 #[pymethods]
 impl PyChessBoard {
     #[new]
-    #[pyo3(signature = (fen = None, move_count = None))]
-    pub fn new(fen: Option<&str>, move_count: Option<u16>) -> PyResult<Self> {
+    #[pyo3(signature = (fen = None, move_count = None, halfmove_clock = None, position_history = None))]
+    pub fn new(
+        fen: Option<&str>,
+        move_count: Option<u16>,
+        halfmove_clock: Option<u16>,
+        position_history: Option<Vec<u64>>,
+    ) -> PyResult<Self> {
         let board = match fen {
             Some(fen_str) => Board::from_str(fen_str).map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Invalid FEN: {}", e))
@@ -48,9 +56,16 @@ impl PyChessBoard {
             None => Board::default(),
         };
 
+        let mut history = position_history.unwrap_or_default();
+        if history.is_empty() {
+            history.push(board.get_hash());
+        }
+
         Ok(Self {
             board,
             move_count: move_count.unwrap_or(0),
+            halfmove_clock: halfmove_clock.unwrap_or(0),
+            position_history: history,
         })
     }
 
@@ -58,11 +73,7 @@ impl PyChessBoard {
         match ChessMove::from_str(move_str) {
             Ok(move_) => {
                 if self.board.legal(move_) {
-                    let new_board = self.board.make_move_new(move_);
-                    Ok(Self {
-                        board: new_board,
-                        move_count: self.move_count + 1,
-                    })
+                    Ok(self.make_chess_move(move_))
                 } else {
                     Err(PyErr::new::<pyo3::exceptions::PyException, _>(format!(
                         "Illegal move: {}",
@@ -119,9 +130,19 @@ impl PyChessBoard {
             ))
         })?;
 
+        // Mirror history (hashes will be different for mirrored board, so we clear it
+        // or re-generate. Actually, for mirroring during training, we usually only care
+        // about the current policy/value, so history might not be critical, but let's
+        // keep it consistent if possible. However, Zobrist hashes aren't easily mirrored.
+        // For now, we'll just start a new history with the mirrored board hash.
+        let mut mirrored_history = Vec::with_capacity(1);
+        mirrored_history.push(mirrored_board.get_hash());
+
         Ok(Self {
             board: mirrored_board,
             move_count: self.move_count,
+            halfmove_clock: self.halfmove_clock,
+            position_history: mirrored_history,
         })
     }
 
@@ -132,7 +153,11 @@ impl PyChessBoard {
     }
 
     pub fn get_game_status(&self) -> GameStatus {
-        if self.move_count >= MAX_MOVES {
+        if self.move_count >= MAX_MOVES || self.halfmove_clock >= 100 {
+            return GameStatus::DrawByRule;
+        }
+
+        if self.is_threefold_repetition() {
             return GameStatus::DrawByRule;
         }
 
@@ -146,6 +171,20 @@ impl PyChessBoard {
                 GameStatus::Ongoing
             }
         }
+    }
+
+    pub fn is_threefold_repetition(&self) -> bool {
+        if self.position_history.len() < 3 {
+            return false;
+        }
+        let current_hash = self.board.get_hash();
+        let mut count = 0;
+        for &h in &self.position_history {
+            if h == current_hash {
+                count += 1;
+            }
+        }
+        count >= 3
     }
 
     #[staticmethod]
@@ -178,6 +217,8 @@ impl PyChessBoard {
                     let py_board = PyChessBoard {
                         board,
                         move_count: mc,
+                        halfmove_clock: 0,           // Unknown for FEN batch
+                        position_history: Vec::new(), // Unknown for FEN batch
                     };
                     py_board.to_feature_planes()
                 })
@@ -327,9 +368,26 @@ impl PyChessBoard {
     }
 
     pub fn make_chess_move(&self, move_obj: ChessMove) -> Self {
+        let piece = self.board.piece_on(move_obj.get_source());
+        let is_pawn_move = piece == Some(Piece::Pawn);
+        let is_capture = self.board.color_on(move_obj.get_dest()).is_some();
+        let is_en_passant = is_pawn_move && Some(move_obj.get_dest()) == self.board.en_passant();
+
+        let new_board = self.board.make_move_new(move_obj);
+        let mut new_history = self.position_history.clone();
+        new_history.push(new_board.get_hash());
+
+        let new_halfmove_clock = if is_pawn_move || is_capture || is_en_passant {
+            0
+        } else {
+            self.halfmove_clock + 1
+        };
+
         Self {
-            board: self.board.make_move_new(move_obj),
+            board: new_board,
             move_count: self.move_count + 1,
+            halfmove_clock: new_halfmove_clock,
+            position_history: new_history,
         }
     }
 }
