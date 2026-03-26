@@ -10,6 +10,59 @@ def setup_default_logging():
 setup_default_logging()
 logger = logging.getLogger(__name__)
 
+def cleanup_old_files(checkpoint_dir, max_keep=5, max_replay_keep=1):
+    """
+    Prunes old checkpoints keeping only the `max_keep` most recent ones,
+    and prunes old replay buffers keeping only the `max_replay_keep` most recent.
+    """
+    if not os.path.exists(checkpoint_dir):
+        return
+
+    # 1. Prune Models, Optimizers, Metadata
+    checkpoint_files = glob.glob(os.path.join(checkpoint_dir, "model_*.pt"))
+    if checkpoint_files:
+        steps = []
+        for f in checkpoint_files:
+            try:
+                step = int(os.path.basename(f).split('_')[1].split('.')[0])
+                steps.append(step)
+            except (ValueError, IndexError):
+                pass
+        
+        steps.sort(reverse=True)
+        steps_to_remove = steps[max_keep:]
+        
+        for step in steps_to_remove:
+            for prefix, ext in [("model", "pt"), ("optim", "pt"), ("meta", "json")]:
+                filepath = os.path.join(checkpoint_dir, f"{prefix}_{step:06d}.{ext}")
+                try:
+                    if os.path.exists(filepath):
+                        os.remove(filepath)
+                except OSError as e:
+                    logger.warning(f"Failed to remove old checkpoint file {filepath}: {e}")
+
+    # 2. Prune Replay Buffers
+    replay_files = glob.glob(os.path.join(checkpoint_dir, "replay_*.pkl"))
+    if replay_files:
+        steps = []
+        for f in replay_files:
+            try:
+                step = int(os.path.basename(f).split('_')[1].split('.')[0])
+                steps.append(step)
+            except (ValueError, IndexError):
+                pass
+        
+        steps.sort(reverse=True)
+        steps_to_remove = steps[max_replay_keep:]
+        
+        for step in steps_to_remove:
+            filepath = os.path.join(checkpoint_dir, f"replay_{step:06d}.pkl")
+            try:
+                if os.path.exists(filepath):
+                    os.remove(filepath)
+            except OSError as e:
+                logger.warning(f"Failed to remove old replay buffer {filepath}: {e}")
+
 def save_checkpoint(checkpoint_dir, step, model_state, optimizer_state, metadata):
     """
     Saves a checkpoint consisting of model weights, optimizer state, and a metadata JSON.
@@ -31,6 +84,8 @@ def save_checkpoint(checkpoint_dir, step, model_state, optimizer_state, metadata
     with open(meta_path, "w") as f:
         json.dump(metadata, f, indent=4)
     logger.info(f"Saved metadata to {meta_path}")
+    
+    cleanup_old_files(checkpoint_dir, max_keep=5)
 
 def find_latest_step(checkpoint_dir):
     """

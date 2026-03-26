@@ -10,7 +10,7 @@ These should be fixed first, as they directly affect training quality.
 
 ---
 
-### Bug 1: Policy Loss Uses Log-Softmax Targets Against Log-Softmax Predictions
+### [x] Bug 1: Policy Loss Uses Log-Softmax Targets Against Log-Softmax Predictions
 
 **Files**: [neural_network.py](file:///home/timi/deeplearning/tutorial/rLearning/nano-alpha-zero/nano_alpha_zero/neural_network.py#L74), [training_manager.py](file:///home/timi/deeplearning/tutorial/rLearning/nano-alpha-zero/nano_alpha_zero/training_manager.py#L391)
 
@@ -35,7 +35,7 @@ policy_loss = F.kl_div(pred_policy_logits, policy_batch, reduction='batchmean')
 
 ---
 
-### Bug 2: `games_per_sec` Metric is Meaningless
+### [x] Bug 2: `games_per_sec` Metric is Meaningless
 
 **File**: [training_manager.py](file:///home/timi/deeplearning/tutorial/rLearning/nano-alpha-zero/nano_alpha_zero/training_manager.py#L404)
 
@@ -49,7 +49,7 @@ games_per_sec = samples_collected_since_last_train / dt if dt > 0 else 0
 
 ---
 
-### Bug 3: `total_training_time` Accumulates Wrong Intervals
+### [x] Bug 3: `total_training_time` Accumulates Wrong Intervals
 
 **File**: [training_manager.py](file:///home/timi/deeplearning/tutorial/rLearning/nano-alpha-zero/nano_alpha_zero/training_manager.py#L399-L401)
 
@@ -86,7 +86,7 @@ During `selection()`, the code follows the best child path until it finds a node
 
 ---
 
-## Phase 2: Gumbel AlphaZero (Gumbel MuZero without Dynamics)
+## [x] Phase 2: Gumbel AlphaZero (Gumbel MuZero without Dynamics)
 
 **Reference**: [Policy improvement by planning with Gumbel (Danihelka et al., 2022)](https://arxiv.org/abs/2104.06303)
 
@@ -170,7 +170,7 @@ With Gumbel MCTS, you can safely reduce `mcts_simulations` from 50 to **16 or ev
 
 ---
 
-### Step 3.1: Reduce Max Game Length
+### [x] Step 3.1: Reduce Max Game Length
 
 **File**: [chess_board.rs](file:///home/timi/deeplearning/tutorial/rLearning/nano-alpha-zero/rust_mcts_core/src/chess_board.rs#L13)
 
@@ -185,10 +185,10 @@ const MAX_MOVES: u16 = 200;
 
 ---
 
-### Step 3.2: Add Draw Penalty (Negative Reward for Draws)
-
+### [x] Step 3.2: Add Draw Penalty (Negative Reward for Draws)
+    
 **File**: [training_manager.py](file:///home/timi/deeplearning/tutorial/rLearning/nano-alpha-zero/nano_alpha_zero/training_manager.py#L267-L277)
-
+    
 Currently, draws return `terminal_value = 0.0`. For the early training phase, a small negative draw penalty encourages the model to play for decisive games:
 
 ```python
@@ -247,7 +247,7 @@ To increase game diversity and reduce draws from symmetric play:
 
 ---
 
-### Step 4.1: Fix the Training Ratio
+### [x] Step 4.1: Fix the Training Ratio
 
 **File**: [training_manager.py](file:///home/timi/deeplearning/tutorial/rLearning/nano-alpha-zero/nano_alpha_zero/training_manager.py#L373)
 
@@ -273,7 +273,7 @@ num_updates = int(samples_collected_since_last_train * target_ratio / batch_size
 
 ---
 
-### Step 4.2: Add Learning Rate Warmup + Cosine Decay
+### [x] Step 4.2: Add Learning Rate Warmup + Cosine Decay
 
 **File**: [training_manager.py](file:///home/timi/deeplearning/tutorial/rLearning/nano-alpha-zero/nano_alpha_zero/training_manager.py#L306)
 
@@ -300,7 +300,7 @@ if step < warmup_steps:
 
 ---
 
-### Step 4.3: Add Gradient Clipping
+### [x] Step 4.3: Add Gradient Clipping
 
 **File**: [training_manager.py](file:///home/timi/deeplearning/tutorial/rLearning/nano-alpha-zero/nano_alpha_zero/training_manager.py#L395-L396)
 
@@ -314,7 +314,7 @@ This prevents training instability from large gradients, especially early in tra
 
 ---
 
-### Step 4.4: Use Prioritized Replay or Freshness Weighting
+### [x] Step 4.4: Use Prioritized Replay or Freshness Weighting
 
 The current replay buffer samples uniformly. Early in training, this causes two problems:
 1. Old (low-quality) data drowns out newer (higher-quality) data
@@ -385,7 +385,7 @@ state_batch = torch.from_numpy(state_array).pin_memory().to(device, non_blocking
 
 ---
 
-### Step 5.4: Use TorchScript or CUDA Graphs for Inference
+### [x] Step 5.4: Use TorchScript or CUDA Graphs for Inference
 
 Since the actor uses a fixed batch size (`games_per_actor`), CUDA graphs can eliminate kernel launch overhead:
 
@@ -404,7 +404,7 @@ if device.type == 'cuda':
 
 ---
 
-## Phase 6: Logging & Observability
+## [x] Phase 6: Logging & Observability
 
 ---
 
@@ -454,16 +454,16 @@ log_dict["policy/entropy"] = entropy.item()
 | Priority | Phase | Impact | Effort |
 |----------|-------|--------|--------|
 | 🔴 P0 | [x] Bug 4: Repetition detection | Fixes root cause of draws | Medium |
-| 🔴 P0 | Step 3.1: Reduce max game length | Immediate draw reduction | Trivial |
-| 🔴 P0 | Step 4.1: Fix 10x training ratio | Correct training dynamics | Trivial |
-| 🟡 P1 | Phase 2: Gumbel MCTS | Better early learning | High |
-| 🟡 P1 | Step 3.2: Draw penalty | Incentivize decisive play | Trivial |
-| 🟡 P1 | Step 4.3: Gradient clipping | Training stability | Trivial |
-| 🟢 P2 | Step 4.2: LR warmup | Training quality | Low |
-| 🟢 P2 | Phase 6: Better logging | Observability | Low |
-| 🔵 P3 | Step 5.4: CUDA graphs for actor inference | Actor throughput | Medium |
-| 🔵 P3 | Step 4.4: Replay weighting | Sample efficiency | Medium |
-| 🔵 P3 | Step 3.4: Opening randomization | Game diversity | Low |
+| 🔴 P0 | [x] Step 3.1: Reduce max game length | Immediate draw reduction | Trivial |
+| 🔴 P0 | [x] Step 4.1: Fix 10x training ratio | Correct training dynamics | Trivial |
+| 🟡 P1 | [x] Phase 2: Gumbel MCTS | Better early learning | High |
+| 🟡 P1 | [x] Step 3.2: Draw penalty | Incentivize decisive play | Trivial |
+| 🟡 P1 | [x] Step 4.3: Gradient clipping | Training stability | Trivial |
+| 🟢 P2 | [x] Step 4.2: LR warmup | Training quality | Low |
+| 🟢 P2 | [x] Phase 6: Better logging | Observability | Low |
+| 🔵 P3 | [x] Step 5.4: CUDA graphs for actor inference | Actor throughput | Medium |
+| 🔵 P3 | [x] Step 4.4: Replay weighting | Sample efficiency | Medium |
+| 🔵 P3 | [x] Step 3.4: Opening randomization | Game diversity | Low |
 | ⚪ P4 | Step 5.1, 5.2, 5.3: Training-side optimizations | Not bottleneck | Low |
 
 ---

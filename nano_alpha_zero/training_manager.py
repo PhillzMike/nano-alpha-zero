@@ -34,6 +34,13 @@ def print_config(config):
     print(f"🧠 Architecture: {config['num_residual_blocks']} blocks | {config['num_filters']} filters")
     print(f"👥 Actors: {config['num_actors']} | Batch Size: {config['training_batch_size']}")
     print(f"🎮 Games per Actor: {config['games_per_actor']} | Simulations: {config['mcts_simulations']}")
+    print(f"⚙️  Optim: Ratio={config.get('train_ratio', 1.0):.2f} | Warmup={config.get('warmup_steps', 1000)} | DrawPen={config.get('draw_penalty', 0.0):.2f}")
+    if config.get("use_gumbel", True):
+        print(f"🎲 MCTS: Gumbel AlphaZero (c_visit={config.get('c_visit', 50.0)}, c_scale={config.get('c_scale', 1.0)})")
+    else:
+        print(f"🎲 MCTS: Standard AlphaZero (c_puct={config.get('c_puct', 4.0)})")
+    if config.get("opening_random_moves", 0) > 0:
+        print(f"🎲 Opening: First {config.get('opening_random_moves')} moves random")
     print(f"⏱️  Duration: {config['duration']}s | Log every {config['log_every']} steps")
     print("─" * 60)
 
@@ -50,16 +57,14 @@ DEFAULT_CONFIG = {
     "temperature_drop_move": 40,
     
     "checkpoint_dir": "./checkpoints/",
-    "replay_buffer_path": "./checkpoints/test_replay_buffer.pkl",
+    "save_replay_buffer": True,
     "model_save_interval": 50,
     "log_every": 1,
 
     "queue_max_size": 40000, 
-    "mcts_params": {
-        "c_puct": 4,
-        "dirichlet_epsilon": 0.25,
-        "dirichlet_alpha": 0.3
-    },
+    "c_puct": 4.0,
+    "dirichlet_epsilon": 0.25,
+    "dirichlet_alpha": 0.3,
     # Network Architecture
     "num_residual_blocks": 10,
     "num_filters": 256,
@@ -155,17 +160,18 @@ class NNEvaluator:
                 self.static_input = torch.zeros_like(tensor_batch)
                 self.graph = torch.cuda.CUDAGraph()
                 
-                # Warmup
-                s = torch.cuda.Stream()
-                s.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(s):
-                    for _ in range(3):
-                        self.model(self.static_input)
-                torch.cuda.current_stream().wait_stream(s)
-                
-                # Capture
-                with torch.cuda.graph(self.graph):
-                    self.static_policy, self.static_value = self.model(self.static_input, output_policy_in_prob=True)
+                with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_amp_inference):
+                    # Warmup
+                    s = torch.cuda.Stream()
+                    s.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(s):
+                        for _ in range(3):
+                            self.model(self.static_input, output_policy_in_prob=True)
+                    torch.cuda.current_stream().wait_stream(s)
+                    
+                    # Capture
+                    with torch.cuda.graph(self.graph):
+                        self.static_policy, self.static_value = self.model(self.static_input, output_policy_in_prob=True)
                 self.graph_captured = True
 
             self.static_input.copy_(tensor_batch)
@@ -250,9 +256,9 @@ def actor_process(process_id, device_id, data_queue, log_queue, stop_event, conf
         net = torch.compile(net, mode='max-autotune', fullgraph=True)
 
     mcts = MCTS(
-        c_puct=config["mcts_params"]["c_puct"],
-        dirichlet_epsilon=config["mcts_params"]["dirichlet_epsilon"],
-        dirichlet_alpha=config["mcts_params"]["dirichlet_alpha"],
+        c_puct=config.get("c_puct", 4.0),
+        dirichlet_epsilon=config.get("dirichlet_epsilon", 0.25),
+        dirichlet_alpha=config.get("dirichlet_alpha", 0.3),
         use_gumbel=config.get("use_gumbel", False),
         c_visit=config.get("c_visit", 50.0),
         c_scale=config.get("c_scale", 1.0)
@@ -360,7 +366,6 @@ def trainer_process(data_queue, log_queue, stop_event, config):
     optimizer = optim.AdamW(net.parameters(), lr=config.get("lr", 2e-4), weight_decay=config.get("weight_decay", 1e-4))
 
     checkpoint_dir = config["checkpoint_dir"]
-    replay_buffer_path = config["replay_buffer_path"]
     os.makedirs(checkpoint_dir, exist_ok=True)
 
     replay_buffer = NumpyReplayBuffer(capacity=config["replay_buffer_size"])
@@ -379,10 +384,14 @@ def trainer_process(data_queue, log_queue, stop_event, config):
             total_training_time = metadata.get("total_training_time", 0)
             print(f"[Trainer] Loaded model and optimizer state from step {step}. Total training time: {total_training_time:.2f}s")
 
-            if os.path.exists(replay_buffer_path):
-                with open(replay_buffer_path, 'rb') as f:
-                    replay_buffer = pickle.load(f)
-                print(f"[Trainer] Loaded replay buffer with {len(replay_buffer)} experiences.")
+            if config.get("save_replay_buffer", True):
+                replay_buffer_path = os.path.join(checkpoint_dir, f"replay_{latest_step:06d}.pkl")
+                if os.path.exists(replay_buffer_path):
+                    with open(replay_buffer_path, 'rb') as f:
+                        replay_buffer = pickle.load(f)
+                    print(f"[Trainer] Loaded replay buffer with {len(replay_buffer)} experiences.")
+                else:
+                    print(f"[Trainer] No replay buffer found at {replay_buffer_path}.")
 
         except Exception as e:
             print(f"[Trainer] Could not load checkpoint, starting from scratch. Error: {e}")
@@ -504,6 +513,15 @@ def trainer_process(data_queue, log_queue, stop_event, config):
                         "total_training_time": total_training_time,
                     }
                     save_checkpoint(checkpoint_dir, step, net.state_dict(), optimizer.state_dict(), metadata)
+                    
+                    if config.get("save_replay_buffer", True):
+                        replay_buffer_path = os.path.join(checkpoint_dir, f"replay_{step:06d}.pkl")
+                        try:
+                            with open(replay_buffer_path, 'wb') as f:
+                                pickle.dump(replay_buffer, f)
+                            print(f"[Trainer] Saved replay buffer to {replay_buffer_path}")
+                        except Exception as e:
+                            print(f"[Trainer] Error saving replay buffer during checkpoint: {e}")
 
             samples_collected_since_last_train %= batch_size
             time_last_train = time.time()
@@ -520,11 +538,13 @@ def trainer_process(data_queue, log_queue, stop_event, config):
         save_checkpoint(checkpoint_dir, step, net.state_dict(), optimizer.state_dict(), metadata)
     
     try:
-        with open(replay_buffer_path, 'wb') as f:
-            pickle.dump(replay_buffer, f)
-        print(f"[Trainer] Saved replay buffer to {replay_buffer_path}")
+        if config.get("save_replay_buffer", True):
+            replay_buffer_path = os.path.join(checkpoint_dir, f"replay_{step:06d}.pkl")
+            with open(replay_buffer_path, 'wb') as f:
+                pickle.dump(replay_buffer, f)
+            print(f"[Trainer] Saved final replay buffer to {replay_buffer_path}")
     except Exception as e:
-        print(f"[Trainer] Error saving replay buffer: {e}")
+        print(f"[Trainer] Error saving final replay buffer: {e}")
 
     print("[Trainer] Shutdown complete.")
 
@@ -678,6 +698,7 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint-dir", type=str, default="./checkpoints/", help="Dir to save checkpoints")
     parser.add_argument("--log-every", type=int, default=100, help="Steps between logging")
     parser.add_argument("--save-every", type=int, dest="model_save_interval", default=500, help="Steps between checkpoints")
+    parser.add_argument("--no-save-replay", action="store_false", dest="save_replay_buffer", help="Disable saving the replay buffer")
     parser.add_argument("--profile", action="store_true", help="Enable profiling (disables checkpoints)")
     
     # Hyperparameters
@@ -687,6 +708,22 @@ if __name__ == "__main__":
     parser.add_argument("--min-batch-size", type=int, dest="min_batch_size", default=10000, help="Minimum buffer size before training starts")
     parser.add_argument("--lr", type=float, default=2e-4, help="Learning rate")
     
+    # Optimization & Algorithm
+    parser.add_argument("--train-ratio", type=float, default=1.0, help="Ratio of training updates to collected samples")
+    parser.add_argument("--draw-penalty", type=float, default=0.0, help="Penalty for draws (0.0 to 1.0)")
+    parser.add_argument("--warmup-steps", type=int, default=1000, help="Learning rate warmup steps")
+    parser.add_argument("--grad-clip", type=float, default=1.0, help="Gradient clipping norm norm")
+    parser.add_argument("--opening-random-moves", type=int, default=0, help="Number of random moves at start of game")
+    
+    # Gumbel MCTS
+    parser.add_argument("--use-gumbel", action="store_true", default=True, help="Use Gumbel AlphaZero logic")
+    parser.add_argument("--c-puct", type=float, default=4.0, help="PUCT exploration coefficient")
+    parser.add_argument("--dirichlet-epsilon", type=float, default=0.25, help="Dirichlet noise weight")
+    parser.add_argument("--dirichlet-alpha", type=float, default=0.3, help="Dirichlet noise alpha")
+    parser.add_argument("--c-visit", type=float, default=50.0, help="Gumbel c_visit parameter")
+    parser.add_argument("--c-scale", type=float, default=1.0, help="Gumbel c_scale parameter")
+    parser.add_argument("--no-cuda-graph", action="store_false", dest="use_cuda_graph", help="Disable CUDA graphs")
+
     # Network Architecture
     parser.add_argument("--num-res-blocks", type=int, dest="num_residual_blocks", default=10, help="Number of residual blocks")
     parser.add_argument("--num-filters", type=int, default=256, help="Number of filters in conv layers")
