@@ -459,12 +459,12 @@ log_dict["policy/entropy"] = entropy.item()
 | 🟡 P1 | Phase 2: Gumbel MCTS | Better early learning | High |
 | 🟡 P1 | Step 3.2: Draw penalty | Incentivize decisive play | Trivial |
 | 🟡 P1 | Step 4.3: Gradient clipping | Training stability | Trivial |
-| 🟢 P2 | Step 5.2: Restore parallel FEN | Throughput | Low |
 | 🟢 P2 | Step 4.2: LR warmup | Training quality | Low |
 | 🟢 P2 | Phase 6: Better logging | Observability | Low |
-| 🔵 P3 | Step 5.1, 5.3, 5.4: CUDA optimizations | Throughput | Medium |
+| 🔵 P3 | Step 5.4: CUDA graphs for actor inference | Actor throughput | Medium |
 | 🔵 P3 | Step 4.4: Replay weighting | Sample efficiency | Medium |
 | 🔵 P3 | Step 3.4: Opening randomization | Game diversity | Low |
+| ⚪ P4 | Step 5.1, 5.2, 5.3: Training-side optimizations | Not bottleneck | Low |
 
 ---
 

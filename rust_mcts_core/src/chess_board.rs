@@ -10,7 +10,7 @@ use std::str::FromStr;
 pub const BOARD_SIZE: usize = 64; // 8x8
 pub const NUM_INPUT_PLANES: usize = 19;
 
-const MAX_MOVES: u16 = 200;
+const MAX_MOVES: u16 = 80;
 
 #[pyclass]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
