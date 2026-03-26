@@ -10,7 +10,7 @@ use std::str::FromStr;
 pub const BOARD_SIZE: usize = 64; // 8x8
 pub const NUM_INPUT_PLANES: usize = 19;
 
-const MAX_MOVES: u16 = 80;
+const MAX_MOVES: u16 = 500;
 
 #[pyclass]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,8 +156,10 @@ impl PyChessBoard {
         ];
         let mut score: i32 = 0;
         for (piece, value) in piece_values {
-            let white = (self.board.pieces(piece) & self.board.color_combined(Color::White)).popcnt() as i32;
-            let black = (self.board.pieces(piece) & self.board.color_combined(Color::Black)).popcnt() as i32;
+            let white = (self.board.pieces(piece) & self.board.color_combined(Color::White))
+                .popcnt() as i32;
+            let black = (self.board.pieces(piece) & self.board.color_combined(Color::Black))
+                .popcnt() as i32;
             score += (white - black) * value;
         }
         score
@@ -234,7 +236,7 @@ impl PyChessBoard {
                     let py_board = PyChessBoard {
                         board,
                         move_count: mc,
-                        halfmove_clock: 0,           // Unknown for FEN batch
+                        halfmove_clock: 0,            // Unknown for FEN batch
                         position_history: Vec::new(), // Unknown for FEN batch
                     };
                     py_board.to_feature_planes()
