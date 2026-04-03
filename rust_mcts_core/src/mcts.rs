@@ -152,6 +152,8 @@ impl MCTS {
         nn_evaluator: &PyObject,
         add_dirichlet_noise: bool,
     ) -> PyResult<()> {
+        let t_start = std::time::Instant::now();
+
         let selections: Vec<(usize, usize)> = trees
             .par_iter()
             .enumerate()
@@ -161,6 +163,7 @@ impl MCTS {
             })
             .collect();
 
+        let t_selection = t_start.elapsed();
         let mut nn_batch: Vec<(usize, usize)> = Vec::new();
         let mut terminal_nodes: Vec<(usize, usize)> = Vec::new();
 
@@ -177,11 +180,21 @@ impl MCTS {
             self.backpropagation(&mut trees[tree_idx], leaf_idx, reward);
         }
 
+        let mut t_prepare = std::time::Duration::new(0, 0);
+        let mut t_nn = std::time::Duration::new(0, 0);
+        let mut t_expansion = std::time::Duration::new(0, 0);
+
         if !nn_batch.is_empty() {
+            let t_prepare_start = std::time::Instant::now();
             let flat_states = self.prepare_nn_batch(&nn_batch, trees);
+            t_prepare = t_prepare_start.elapsed();
+
+            let t_nn_start = std::time::Instant::now();
             let (policies, values) =
                 self.nnet_predict(py, nn_evaluator, nn_batch.len(), &flat_states)?;
+            t_nn = t_nn_start.elapsed();
 
+            let t_expansion_start = std::time::Instant::now();
             // OPTIMIZED: Use a flat policies vec to reduce allocations
             let mut expansion_data: Vec<Option<(&[f32], f32, usize)>> = vec![None; trees.len()];
             for (i, (tree_idx, leaf_idx)) in nn_batch.into_iter().enumerate() {
@@ -198,7 +211,22 @@ impl MCTS {
                     Ok(())
                 },
             )?;
+            t_expansion = t_expansion_start.elapsed();
         }
+
+        // use std::sync::atomic::{AtomicUsize, Ordering};
+        // static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        // let count = CALL_COUNT.fetch_add(1, Ordering::Relaxed);
+        // if count % 1000 == 0 {
+        //     println!("[Rust MCTS Profiling] batch_process total: {:.2}ms (selection: {:.2}ms, prepare_nn: {:.2}ms, nnet_predict (python+IPC wait): {:.2}ms, expansion/backprop: {:.2}ms)",
+        //         t_start.elapsed().as_secs_f64() * 1000.0,
+        //         t_selection.as_secs_f64() * 1000.0,
+        //         t_prepare.as_secs_f64() * 1000.0,
+        //         t_nn.as_secs_f64() * 1000.0,
+        //         t_expansion.as_secs_f64() * 1000.0
+        //     );
+        // }
+
         Ok(())
     }
 

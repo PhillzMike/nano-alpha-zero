@@ -53,7 +53,7 @@ DEFAULT_CONFIG = {
     "run": "dummy",
     "num_actors": 1,
     "games_per_actor": 512,
-    "replay_buffer_size": 200000,
+    "replay_buffer_size": 500000,
     "training_batch_size": 1024,
     'min_batch_size': 10000,
     "mcts_simulations": 16,
@@ -165,11 +165,12 @@ class SharedMemoryChannel:
             'batch_size': feat_bytes + pol_bytes + val_bytes,
         }
 
-    def __init__(self, actor_id, games_per_actor, shm_name, request_ready, response_ready):
+    def __init__(self, actor_id, games_per_actor, shm_name, request_ready, response_ready, stop_event=None):
         self.actor_id = actor_id
         self.games_per_actor = games_per_actor
         self.request_ready = request_ready
         self.response_ready = response_ready
+        self.stop_event = stop_event
 
         self.shm = shared_memory.SharedMemory(name=shm_name, create=False)
         offsets = self.compute_offsets(games_per_actor)
@@ -193,7 +194,7 @@ class SharedMemoryChannel:
         self._call_count = 0
         self._write_s = 0.0
         self._wait_s = 0.0
-        self._log_every = 50
+        self._log_every = 250
 
     def __call__(self, board_features_batch):
         """Actor-side: write features to shm, signal, wait for response."""
@@ -209,7 +210,12 @@ class SharedMemoryChannel:
 
         # Wait for response
         t1 = time.perf_counter()
-        self.response_ready.wait()
+        if self.stop_event is not None:
+            while not self.response_ready.wait(timeout=0.1):
+                if self.stop_event.is_set():
+                    raise RuntimeError("Inference server exited")
+        else:
+            self.response_ready.wait()
         self.response_ready.clear()
         self._wait_s += time.perf_counter() - t1
 
@@ -264,7 +270,7 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
     _total_prep_s = 0.0
     _total_post_s = 0.0
     _batch_size_counts = {}
-    _log_every = 50
+    _log_every = 250
 
     # Pre-allocate buffers to avoid per-iteration allocations
     max_batch_sz = num_actors * games_per_actor
@@ -303,7 +309,7 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
         if not ready_actors:
             continue
 
-        # Quick drain: check for more actors that became ready
+        # Quick drain: check for more actors that are already ready (no waiting)
         ready_set = set(ready_actors)
         for i in range(num_actors):
             if i not in ready_set and request_ready_events[i].is_set():
@@ -365,7 +371,7 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
             response_ready_events[actor_id].set()
         _total_post_s += time.perf_counter() - t_post_start
 
-        # _infer_call_count += 1
+        _infer_call_count += 1
         # if _infer_call_count % _log_every == 0:
         #     n = _infer_call_count
         #     top_sizes = sorted(_batch_size_counts.items(), key=lambda x: -x[1])[:3]
@@ -389,6 +395,7 @@ def logging_process(log_queue, stop_event, config):
 
     total_checkmates = 0
     total_draws = 0
+    total_moves_played = 0
     game_lengths = []
     checkmate_lengths = []
     white_first_moves = Counter()
@@ -410,6 +417,8 @@ def logging_process(log_queue, stop_event, config):
                     white_first_moves[msg['white_first_move']] += 1
                 if 'black_first_move' in msg:
                     black_first_moves[msg['black_first_move']] += 1
+            elif msg['type'] == 'actor_shutdown':
+                total_moves_played += msg.get('moves', 0)
             elif msg['type'] == 'train_stats':
                 step = msg.get('step')
                 log_dict = msg.get('data', {})
@@ -445,6 +454,7 @@ def logging_process(log_queue, stop_event, config):
 
     total_games = total_checkmates + total_draws
     print(f"\n[Logger] Run finished. Total games played by actors: {total_games}")
+    print(f"[Logger] Total individual moves generated across all active boards: {total_moves_played}")
     print(f"[Logger] Checkmates: {total_checkmates}, Draws: {total_draws}")
     
     if wandb_run:
@@ -469,7 +479,7 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
         c_scale=config.get("c_scale", 1.0)
     )
     
-    nn_evaluator = SharedMemoryChannel(process_id, config["games_per_actor"], shm_name, request_ready, response_ready)
+    nn_evaluator = SharedMemoryChannel(process_id, config["games_per_actor"], shm_name, request_ready, response_ready, stop_event)
 
     num_parallel_games = config["games_per_actor"]
     boards = [ChessBoard() for _ in range(num_parallel_games)]
@@ -478,19 +488,29 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
     total_games_played_by_actor = 0
     mcts_search_calls = 0
 
+    t_search_total = 0.0
+    t_move_total = 0.0
+    steps_count = 0
+
     # Wait briefly for inference server to be ready
     time.sleep(2)
 
     while not stop_event.is_set():
         batch_to_search = boards
+        t0_search = time.perf_counter()
         try:
             policies = mcts.search(batch_to_search, config["mcts_simulations"], nn_evaluator)
             mcts_search_calls += 1
         except Exception as e:
+            if stop_event.is_set():
+                break
             print(f"[Actor {process_id}] Error during MCTS search: {e}.")
             stop_event.set()
             break
         
+        t1_search = time.perf_counter()
+        t_search_total += (t1_search - t0_search)
+
         for i in range(num_parallel_games):
             current_board = boards[i]
             policy = policies[i]
@@ -526,7 +546,7 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
                 
                 terminal_value = 0.0
                 status = new_board.get_game_status()
-                print(f"[Actor {process_id}] Game {total_games_played_by_actor} finished. Status: {status}")
+                # print(f"[Actor {process_id}] Game {total_games_played_by_actor} finished. Status: {status}")
 
                 log_queue.put({
                     'type': 'game_result', 
@@ -553,9 +573,21 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
                 boards[i] = ChessBoard()
                 game_histories[i] = []
                 first_moves[i] = {}
-
+        
+        t_move_total += (time.perf_counter() - t1_search)
+        steps_count += 1
+        # if steps_count % 100 == 0:
+        #     print(f"[Actor {process_id} Python Profiling] Over 100 steps: mcts.search={t_search_total*1000/100:.2f}ms/step, board_updates={t_move_total*1000/100:.2f}ms/step")
+        #     t_search_total = 0.0
+        #     t_move_total = 0.0
+    log_queue.put({
+        'type': 'actor_shutdown',
+        'actor_id': process_id,
+        'moves': mcts_search_calls * num_parallel_games
+    })
     nn_evaluator.close()
     data_queue.cancel_join_thread()
+    
     log_queue.cancel_join_thread()
     print(f"[Actor {process_id}] Shutting down. Played {total_games_played_by_actor} games and called mcts.search {mcts_search_calls} times.")
 

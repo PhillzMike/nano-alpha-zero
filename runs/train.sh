@@ -20,14 +20,48 @@ cd ..
 
 # Run the training script via the training_manager module
 # Pass through all arguments from the bash script (e.g. --run my_exp)
+# export RAYON_NUM_THREADS=1
+# python -m nano_alpha_zero.training_manager \
+#     --duration 60 \
+#     --num-actors 6 \
+#     --num-filters 64 \
+#     --num-res-blocks 6 \
+#     --games-per-actor 512 \
+#     --save-every 200 \
+#     --min-batch-size 5000000 \
+#     --no-save-replay \
+#     --no-wandb
+
+# python -m nano_alpha_zero.training_manager \
+#     --duration 60 \
+#     --num-actors 8 \
+#     --num-filters 64 \
+#     --num-res-blocks 6 \
+#     --games-per-actor 512 \
+#     --save-every 200 \
+#     --min-batch-size 5000000 \
+#     --no-save-replay \
+#     --no-wandb
+
+# python -m nano_alpha_zero.training_manager \
+#     --duration 60 \
+#     --num-actors 8 \
+#     --num-filters 64 \
+#     --num-res-blocks 6 \
+#     --games-per-actor 256 \
+#     --save-every 200 \
+#     --min-batch-size 5000000 \
+#     --no-save-replay \
+#     --no-wandb
+
 python -m nano_alpha_zero.training_manager \
-    --duration 300 \
-    --num-actors 6 \
+    --duration 60 \
+    --num-actors 12 \
     --num-filters 64 \
     --num-res-blocks 6 \
-    --games-per-actor 1024 \
+    --games-per-actor 512 \
     --save-every 200 \
-    --min-batch-size 100000 \
+    --min-batch-size 5000000 \
     --no-save-replay \
     --no-wandb
     
