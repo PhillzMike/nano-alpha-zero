@@ -54,16 +54,20 @@ cd ..
 #     --no-save-replay \
 #     --no-wandb
 
+# Production Training Loop (Resets every 1 hour to prevent OS memory leaks/thrashing)
+echo "Starting 24-Hour Production Training Loop..."
+
+# NOTE: Removed --no-save-replay! You MUST save your replay buffer to disk 
+# or a crash 10 hours in will delete all your accumulated game logic!
+
 python -m nano_alpha_zero.training_manager \
-    --duration 300 \
-    --num-actors 12 \
+    --duration 86400 \
+    --num-actors 8 \
     --num-filters 64 \
     --num-res-blocks 6 \
     --games-per-actor 512 \
     --batch-size 512 \
     --save-every 200 \
-    --min-batch-size 100000 \
-    --no-save-replay \
+    --min-batch-size 20000 \
     --draw-keep-prob 0.5 \
-    # --no-wandb
-    
+    --run prod-d6f64

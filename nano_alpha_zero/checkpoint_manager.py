@@ -72,18 +72,18 @@ def save_checkpoint(checkpoint_dir, step, model_state, optimizer_state, metadata
     # Save model
     model_path = os.path.join(checkpoint_dir, f"model_{step:06d}.pt")
     torch.save(model_state, model_path)
-    logger.info(f"Saved model to {model_path}")
+    # logger.info(f"Saved model to {model_path}")
     
     # Save optimizer
     optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}.pt")
     torch.save(optimizer_state, optimizer_path)
-    logger.info(f"Saved optimizer to {optimizer_path}")
+    # logger.info(f"Saved optimizer to {optimizer_path}")
     
     # Save metadata
     meta_path = os.path.join(checkpoint_dir, f"meta_{step:06d}.json")
     with open(meta_path, "w") as f:
         json.dump(metadata, f, indent=4)
-    logger.info(f"Saved metadata to {meta_path}")
+    # logger.info(f"Saved metadata to {meta_path}")
     
     cleanup_old_files(checkpoint_dir, max_keep=5)
 

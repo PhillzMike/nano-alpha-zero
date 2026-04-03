@@ -800,7 +800,7 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
                         try:
                             with open(replay_buffer_path, 'wb') as f:
                                 pickle.dump(replay_buffer, f)
-                            print(f"[Trainer] Saved replay buffer to {replay_buffer_path}")
+                            # print(f"[Trainer] Saved replay buffer to {replay_buffer_path}")
                         except Exception as e:
                             print(f"[Trainer] Error saving replay buffer during checkpoint: {e}")
 

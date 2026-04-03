@@ -40,6 +40,36 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # --- Agent Configurations ---
 AI_AGENT_CONFIGS = {
+    "prod_d6f64_latest": {
+        "model_path": "./checkpoints/prod-d6f64/model_339600.pt",
+        "num_simulations": 800,
+        "num_filters": 64,
+        "num_residual_blocks": 6,
+        "mcts_args": {
+            "c_puct": 4.0,
+            "dirichlet_epsilon": 0.0,
+            "dirichlet_alpha": 0.3,
+            "use_gumbel": True,
+            "c_visit": 50.0,
+            "c_scale": 1.0,
+        },
+        "display_name": "Prod d6f64 (step 339600, 800 sims)"
+    },
+    "prod_d6f64_deep_search": {
+        "model_path": "./checkpoints/prod-d6f64/model_339600.pt",
+        "num_simulations": 50000,
+        "num_filters": 64,
+        "num_residual_blocks": 6,
+        "mcts_args": {
+            "c_puct": 4.0,
+            "dirichlet_epsilon": 0.0,
+            "dirichlet_alpha": 0.3,
+            "use_gumbel": True,
+            "c_visit": 50.0,
+            "c_scale": 1.0,
+        },
+        "display_name": "Prod d6f64 (step 339600, 50000 sims)"
+    },
     "AlphaZero_test_sims": {
         "model_path": "./checkpoints/random.pth",
         "num_simulations": 10000,
@@ -120,7 +150,9 @@ class AIPlayer:
         self.device = device if device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
         print(f"Initializing AI Player '{config.get('display_name', 'AI')}' on device: {self.device}")
 
-        self.net = AlphaZeroNet()
+        num_filters = config.get("num_filters", 256)
+        num_residual_blocks = config.get("num_residual_blocks", 10)
+        self.net = AlphaZeroNet(num_residual_blocks=num_residual_blocks, num_filters=num_filters)
         self.net.to(self.device)
         self.net = torch.compile(self.net, mode="max-autotune")
         
