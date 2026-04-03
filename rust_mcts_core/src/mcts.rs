@@ -426,7 +426,7 @@ impl MCTS {
 
     fn to_reward(&self, status: GameStatus) -> f32 {
         match status {
-            GameStatus::Stalemate | GameStatus::DrawByRule => 0.0,
+            GameStatus::Stalemate | GameStatus::DrawMaxMoves | GameStatus::DrawFiftyMoveRule | GameStatus::DrawThreefoldRepetition | GameStatus::DrawInsufficientMaterial => 0.0,
             GameStatus::Checkmate => -1.0,
             GameStatus::Ongoing => {
                 panic!("Game is ongoing, to_reward should only be called with a terminal state")

@@ -394,7 +394,12 @@ def logging_process(log_queue, stop_event, config):
     wandb_run = wandb.init(project="nano-alpha-zero", name=config["run"], config=config) if use_wandb else None
 
     total_checkmates = 0
-    total_draws = 0
+    total_stalemates = 0
+    total_draw_max_moves = 0
+    total_draw_fifty_moves = 0
+    total_draw_threefold = 0
+    total_draw_material = 0
+    total_draws_other = 0
     total_moves_played = 0
     game_lengths = []
     checkmate_lengths = []
@@ -405,12 +410,23 @@ def logging_process(log_queue, stop_event, config):
         try:
             msg = log_queue.get(timeout=1.0)
             if msg['type'] == 'game_result':
-                if msg.get('checkmate'):
+                status = msg.get('status', 'Unknown')
+                if status == 'Checkmate' or msg.get('checkmate'):
                     total_checkmates += 1
                     if 'game_length' in msg:
                         checkmate_lengths.append(msg['game_length'])
+                elif status == 'Stalemate':
+                    total_stalemates += 1
+                elif status == 'DrawMaxMoves':
+                    total_draw_max_moves += 1
+                elif status == 'DrawFiftyMoveRule':
+                    total_draw_fifty_moves += 1
+                elif status == 'DrawThreefoldRepetition':
+                    total_draw_threefold += 1
+                elif status == 'DrawInsufficientMaterial':
+                    total_draw_material += 1
                 else:
-                    total_draws += 1
+                    total_draws_other += 1
                 if 'game_length' in msg:
                     game_lengths.append(msg['game_length'])
                 if 'white_first_move' in msg:
@@ -424,7 +440,11 @@ def logging_process(log_queue, stop_event, config):
                 log_dict = msg.get('data', {})
                 
                 log_dict["game/checkmates"] = total_checkmates
-                log_dict["game/draws"] = total_draws
+                log_dict["game/stalemates"] = total_stalemates
+                log_dict["game/draw_max_moves"] = total_draw_max_moves
+                log_dict["game/draw_fifty_moves"] = total_draw_fifty_moves
+                log_dict["game/draw_threefold"] = total_draw_threefold
+                log_dict["game/draw_material"] = total_draw_material
                 if game_lengths:
                     log_dict["game/avg_length"] = sum(game_lengths) / len(game_lengths)
                     log_dict["game/max_length"] = max(game_lengths)
@@ -452,10 +472,10 @@ def logging_process(log_queue, stop_event, config):
                 break
             continue
 
-    total_games = total_checkmates + total_draws
+    total_games = total_checkmates + total_stalemates + total_draw_max_moves + total_draw_fifty_moves + total_draw_threefold + total_draw_material + total_draws_other
     print(f"\n[Logger] Run finished. Total games played by actors: {total_games}")
     print(f"[Logger] Total individual moves generated across all active boards: {total_moves_played}")
-    print(f"[Logger] Checkmates: {total_checkmates}, Draws: {total_draws}")
+    print(f"[Logger] Checkmates: {total_checkmates}, Stalemates: {total_stalemates}, MaxMove: {total_draw_max_moves}, 50Move: {total_draw_fifty_moves}, 3Fold: {total_draw_threefold}, Material: {total_draw_material}")
     
     if wandb_run:
         wandb_run.finish()
@@ -550,7 +570,7 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
 
                 log_queue.put({
                     'type': 'game_result', 
-                    'checkmate': status == GameStatus.Checkmate,
+                    'status': str(status).split('.')[-1],
                     'actor_id': process_id,
                     'game_length': len(game_histories[i]),
                     'white_first_move': first_moves[i].get('white', ''),

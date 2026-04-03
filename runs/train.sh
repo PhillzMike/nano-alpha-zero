@@ -55,13 +55,13 @@ cd ..
 #     --no-wandb
 
 python -m nano_alpha_zero.training_manager \
-    --duration 60 \
+    --duration 300 \
     --num-actors 12 \
     --num-filters 64 \
     --num-res-blocks 6 \
     --games-per-actor 512 \
     --save-every 200 \
-    --min-batch-size 5000000 \
+    --min-batch-size 100000 \
     --no-save-replay \
-    --no-wandb
+    # --no-wandb
     

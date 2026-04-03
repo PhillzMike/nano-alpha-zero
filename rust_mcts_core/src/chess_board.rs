@@ -18,7 +18,10 @@ pub enum GameStatus {
     Ongoing,
     Checkmate,
     Stalemate,
-    DrawByRule,
+    DrawMaxMoves,
+    DrawFiftyMoveRule,
+    DrawThreefoldRepetition,
+    DrawInsufficientMaterial,
 }
 
 #[pyclass]
@@ -172,12 +175,16 @@ impl PyChessBoard {
     }
 
     pub fn get_game_status(&self) -> GameStatus {
-        if self.move_count >= MAX_MOVES || self.halfmove_clock >= 100 {
-            return GameStatus::DrawByRule;
+        if self.move_count >= MAX_MOVES {
+            return GameStatus::DrawMaxMoves;
+        }
+        
+        if self.halfmove_clock >= 100 {
+            return GameStatus::DrawFiftyMoveRule;
         }
 
         if self.is_threefold_repetition() {
-            return GameStatus::DrawByRule;
+            return GameStatus::DrawThreefoldRepetition;
         }
 
         match self.board.status() {
@@ -185,7 +192,7 @@ impl PyChessBoard {
             BoardStatus::Stalemate => GameStatus::Stalemate,
             BoardStatus::Ongoing => {
                 if is_insufficient_material_simple(&self.board) {
-                    return GameStatus::DrawByRule;
+                    return GameStatus::DrawInsufficientMaterial;
                 }
                 GameStatus::Ongoing
             }
