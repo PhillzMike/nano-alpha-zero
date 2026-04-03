@@ -60,8 +60,10 @@ python -m nano_alpha_zero.training_manager \
     --num-filters 64 \
     --num-res-blocks 6 \
     --games-per-actor 512 \
+    --batch-size 512 \
     --save-every 200 \
     --min-batch-size 100000 \
     --no-save-replay \
+    --draw-keep-prob 0.5 \
     # --no-wandb
     

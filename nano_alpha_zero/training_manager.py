@@ -581,6 +581,15 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
                 else:
                     terminal_value = 0.0
                 
+                # Undersample draws if requested
+                if status != GameStatus.Checkmate:
+                    keep_prob = config.get("draw_keep_prob", 1.0)
+                    if keep_prob < 1.0 and np.random.rand() > keep_prob:
+                        boards[i] = ChessBoard()
+                        game_histories[i] = []
+                        first_moves[i] = {}
+                        continue
+
                 # Batch entire game into a single queue put (avoids 500 blocking puts)
                 # Send sparse policies through the queue (~250 bytes vs 18.7KB per move)
                 game_data = []
@@ -1021,6 +1030,7 @@ if __name__ == "__main__":
     # Optimization & Algorithm
     parser.add_argument("--train-ratio", type=float, default=1.0, help="Ratio of training updates to collected samples")
     parser.add_argument("--draw-penalty", type=float, default=0.0, help="Penalty for draws (0.0 to 1.0)")
+    parser.add_argument("--draw-keep-prob", type=float, default=1.0, help="Probability to push a drawn game to the replay buffer")
     parser.add_argument("--warmup-steps", type=int, default=1000, help="Learning rate warmup steps")
     parser.add_argument("--grad-clip", type=float, default=1.0, help="Gradient clipping norm norm")
     parser.add_argument("--opening-random-moves", type=int, default=0, help="Number of random moves at start of game")
