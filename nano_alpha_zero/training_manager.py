@@ -53,7 +53,7 @@ DEFAULT_CONFIG = {
     "run": "dummy",
     "num_actors": 1,
     "games_per_actor": 512,
-    "replay_buffer_size": 500000,
+    "replay_buffer_size": 200000,
     "training_batch_size": 1024,
     'min_batch_size': 10000,
     "mcts_simulations": 16,
@@ -390,9 +390,10 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
 
 def logging_process(log_queue, stop_event, config):
     print("[Logger] Starting.")
-    use_wandb = not config.get("no_wandb", False)
-    wandb_run = wandb.init(project="nano-alpha-zero", name=config["run"], config=config) if use_wandb else None
-
+    run_dir = os.path.join(config["checkpoint_dir"], config["run"])
+    os.makedirs(run_dir, exist_ok=True)
+    stats_path = os.path.join(run_dir, "logger_stats.pkl")
+    
     total_checkmates = 0
     total_stalemates = 0
     total_draw_max_moves = 0
@@ -405,6 +406,44 @@ def logging_process(log_queue, stop_event, config):
     checkmate_lengths = []
     white_first_moves = Counter()
     black_first_moves = Counter()
+
+    wandb_id = None
+    if os.path.exists(stats_path):
+        try:
+            with open(stats_path, 'rb') as f:
+                saved_stats = pickle.load(f)
+                total_checkmates = saved_stats.get('total_checkmates', 0)
+                total_stalemates = saved_stats.get('total_stalemates', 0)
+                total_draw_max_moves = saved_stats.get('total_draw_max_moves', 0)
+                total_draw_fifty_moves = saved_stats.get('total_draw_fifty_moves', 0)
+                total_draw_threefold = saved_stats.get('total_draw_threefold', 0)
+                total_draw_material = saved_stats.get('total_draw_material', 0)
+                total_draws_other = saved_stats.get('total_draws_other', 0)
+                total_moves_played = saved_stats.get('total_moves_played', 0)
+                white_first_moves = saved_stats.get('white_first_moves', Counter())
+                black_first_moves = saved_stats.get('black_first_moves', Counter())
+                wandb_id = saved_stats.get('wandb_id')
+            print(f"[Logger] Resumed statistics from {stats_path}")
+        except Exception as e:
+            print(f"[Logger] Could not load stats from {stats_path}: {e}")
+
+    use_wandb = not config.get("no_wandb", False)
+    # If a run ID was deleted on WandB web UI, we'll get a 409 error if we keep trying to use it as an ID.
+    # By default, use config["run"] as the ID for first-time runs.
+    if wandb_id is None:
+        wandb_id = config["run"]
+
+    wandb_run = wandb.init(
+        project="nano-alpha-zero", 
+        name=config["run"], 
+        id=wandb_id, 
+        resume="allow", 
+        config=config
+    ) if use_wandb else None
+    
+    # Store the actual ID (WandB might generate one if we didn't provide one)
+    if wandb_run:
+        wandb_id = wandb_run.id
 
     while True:
         try:
@@ -477,6 +516,27 @@ def logging_process(log_queue, stop_event, config):
     print(f"[Logger] Total individual moves generated across all active boards: {total_moves_played}")
     print(f"[Logger] Checkmates: {total_checkmates}, Stalemates: {total_stalemates}, MaxMove: {total_draw_max_moves}, 50Move: {total_draw_fifty_moves}, 3Fold: {total_draw_threefold}, Material: {total_draw_material}")
     
+    # Save statistics for resume
+    try:
+        saved_stats = {
+            'total_checkmates': total_checkmates,
+            'total_stalemates': total_stalemates,
+            'total_draw_max_moves': total_draw_max_moves,
+            'total_draw_fifty_moves': total_draw_fifty_moves,
+            'total_draw_threefold': total_draw_threefold,
+            'total_draw_material': total_draw_material,
+            'total_draws_other': total_draws_other,
+            'total_moves_played': total_moves_played,
+            'white_first_moves': white_first_moves,
+            'black_first_moves': black_first_moves,
+            'wandb_id': wandb_id,
+        }
+        with open(stats_path, 'wb') as f:
+            pickle.dump(saved_stats, f)
+        print(f"[Logger] Saved persistent statistics to {stats_path}")
+    except Exception as e:
+        print(f"[Logger] Error saving stats to {stats_path}: {e}")
+
     if wandb_run:
         wandb_run.finish()
     print("[Logger] Shutdown complete.")
@@ -694,10 +754,9 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
             try:
                 game_data = data_queue.get_nowait()
                 # Each item is a batched game: list of (fen, move_count, nz_i, nz_v, value)
+                # Store SPARSE policies in buffer (~300 bytes vs 18.7KB dense per entry)
                 for fen, move_count, nz_i, nz_v, value in game_data:
-                    dense_policy = np.zeros(POLICY_SIZE, dtype=np.float32)
-                    dense_policy[nz_i] = nz_v
-                    replay_buffer.add([fen, move_count, dense_policy, value])
+                    replay_buffer.add([fen, move_count, nz_i, nz_v, value])
                     new_samples += 1
             except Empty:
                 break
@@ -707,6 +766,7 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
                 print("[Trainer] Minimum buffer size reached. Starting training.")
                 training_started = True
                 time_last_train = time.time() # Reset timer when training actually starts
+                samples_collected_since_last_train = 0 # Reset counter to avoid initial spike
             else:
                 time.sleep(1)
                 continue
@@ -724,10 +784,13 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
             for i in range(num_updates):
                 update_t0 = time.time() # Bug 3: local timer for each update
                 samples = replay_buffer.sample(batch_size)
-                fen_states, move_counts, policies, values = zip(*samples)
+                fen_states, move_counts, nz_indices, nz_values, values = zip(*samples)
 
                 state_array = ChessBoard.batch_to_feature_planes(list(fen_states), list(move_counts))
-                policy_array = np.array(policies, dtype=np.float32)
+                # Reconstruct dense policies only for the training batch (512 entries, not 200K)
+                policy_array = np.zeros((batch_size, POLICY_SIZE), dtype=np.float32)
+                for j in range(batch_size):
+                    policy_array[j, nz_indices[j]] = nz_values[j]
                 value_array = np.array(values, dtype=np.float32)
 
                 state_batch = torch.from_numpy(state_array).to(device, non_blocking=True)

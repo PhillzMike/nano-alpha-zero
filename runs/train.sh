@@ -54,20 +54,40 @@ cd ..
 #     --no-save-replay \
 #     --no-wandb
 
-# Production Training Loop (Resets every 1 hour to prevent OS memory leaks/thrashing)
-echo "Starting 24-Hour Production Training Loop..."
+# Training Loop Parameters
+TOTAL_HOURS=${1:-12}
+HOUR_SECONDS=3600
+COOLDOWN_SECONDS=60
 
-# NOTE: Removed --no-save-replay! You MUST save your replay buffer to disk 
-# or a crash 10 hours in will delete all your accumulated game logic!
+echo "Starting ${TOTAL_HOURS}-Hour Production Training Loop..."
+echo "Each iteration will run for 1 hour followed by a ${COOLDOWN_SECONDS}s cooldown."
 
-python -m nano_alpha_zero.training_manager \
-    --duration 86400 \
-    --num-actors 8 \
-    --num-filters 64 \
-    --num-res-blocks 6 \
-    --games-per-actor 512 \
-    --batch-size 512 \
-    --save-every 200 \
-    --min-batch-size 20000 \
-    --draw-keep-prob 0.5 \
-    --run prod-d6f64
+for ((i=1; i<=TOTAL_HOURS; i++)); do
+    echo "----------------------------------------------------------------"
+    echo "🚀 Starting Iteration $i of $TOTAL_HOURS"
+    echo "----------------------------------------------------------------"
+
+    # Run the training manager for 1 hour
+    # Note: --duration is in seconds
+    python -m nano_alpha_zero.training_manager \
+        --duration $HOUR_SECONDS \
+        --num-actors 8 \
+        --num-filters 64 \
+        --num-res-blocks 6 \
+        --games-per-actor 512 \
+        --batch-size 512 \
+        --save-every 200 \
+        --min-batch-size 20000 \
+        --draw-keep-prob 0.5 \
+        --no-save-replay \
+        --run prod-d6f64
+
+    echo "----------------------------------------------------------------"
+    echo "✅ Iteration $i complete."
+    if [ $i -lt $TOTAL_HOURS ]; then
+        echo "💤 Cooling down for ${COOLDOWN_SECONDS}s before next run..."
+        sleep $COOLDOWN_SECONDS
+    fi
+done
+
+echo "🎉 All $TOTAL_HOURS iterations finished!"
