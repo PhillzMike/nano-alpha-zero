@@ -41,34 +41,34 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # --- Agent Configurations ---
 AI_AGENT_CONFIGS = {
     "prod_d6f64_latest": {
-        "model_path": "./checkpoints/prod-d6f64/model_339600.pt",
+        "model_path": "./checkpoints/prod-d6f64/model_936850.pt",
         "num_simulations": 800,
         "num_filters": 64,
         "num_residual_blocks": 6,
         "mcts_args": {
-            "c_puct": 4.0,
+            "c_puct": 1.41,
             "dirichlet_epsilon": 0.0,
             "dirichlet_alpha": 0.3,
             "use_gumbel": True,
             "c_visit": 50.0,
             "c_scale": 1.0,
         },
-        "display_name": "Prod d6f64 (step 339600, 800 sims)"
+        "display_name": "Prod d6f64 (step 936850, 800 sims)"
     },
     "prod_d6f64_deep_search": {
-        "model_path": "./checkpoints/prod-d6f64/model_339600.pt",
+        "model_path": "./checkpoints/prod-d6f64/model_936850.pt",
         "num_simulations": 50000,
         "num_filters": 64,
         "num_residual_blocks": 6,
         "mcts_args": {
-            "c_puct": 4.0,
+            "c_puct": 1.41,
             "dirichlet_epsilon": 0.0,
             "dirichlet_alpha": 0.3,
             "use_gumbel": True,
             "c_visit": 50.0,
             "c_scale": 1.0,
         },
-        "display_name": "Prod d6f64 (step 339600, 50000 sims)"
+        "display_name": "Prod d6f64 (step 936850, 50000 sims)"
     },
     "AlphaZero_test_sims": {
         "model_path": "./checkpoints/random.pth",
