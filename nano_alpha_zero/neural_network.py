@@ -6,7 +6,7 @@ import torch.nn.functional as F
 
 # These constants must match the ones in your Rust code.
 BOARD_SIZE = 8 * 8
-NUM_INPUT_PLANES = 19
+NUM_INPUT_PLANES = 20
 POLICY_SIZE = 4672
 
 class ResidualBlock(nn.Module):

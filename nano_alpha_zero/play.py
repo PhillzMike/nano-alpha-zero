@@ -40,6 +40,36 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # --- Agent Configurations ---
 AI_AGENT_CONFIGS = {
+     "prod_d6f64_v1": {
+        "model_path": "./checkpoints/prod-d6f64-v1/model_805893.pt",
+        "num_simulations": 800,
+        "num_filters": 64,
+        "num_residual_blocks": 6,
+        "mcts_args": {
+            "c_puct": 1.41,
+            "dirichlet_epsilon": 0.0,
+            "dirichlet_alpha": 0.3,
+            "use_gumbel": False,
+            "c_visit": 50.0,
+            "c_scale": 1.0,
+        },
+        "display_name": "Prod d6f64 v1 (step 805893, 800 sims)"
+    },
+     "prod_d6f64_v1_deep": {
+        "model_path": "./checkpoints/prod-d6f64-v1/model_805893.pt",
+        "num_simulations": 10000,
+        "num_filters": 64,
+        "num_residual_blocks": 6,
+        "mcts_args": {
+            "c_puct": 1.41,
+            "dirichlet_epsilon": 0.0,
+            "dirichlet_alpha": 0.3,
+            "use_gumbel": False,
+            "c_visit": 50.0,
+            "c_scale": 1.0,
+        },
+        "display_name": "Prod d6f64 v1 (step 805893, 50000 sims)"
+    },
     "prod_d6f64_latest": {
         "model_path": "./checkpoints/prod-d6f64/model_936850.pt",
         "num_simulations": 800,
@@ -341,6 +371,8 @@ def play_game(player1, player2, num_games=1, start_fen=None):
         turn = "White" if pgn_board.turn == chess.WHITE else "Black"
         running = True
         selected_square = None
+        half_move_count = 0
+        TEMP_HALFMOVES = 0  # Use temperature sampling for first 10 full moves
 
         while running:
             current_player = players[turn]
@@ -370,6 +402,7 @@ def play_game(player1, player2, num_games=1, start_fen=None):
                             board = board.make_move(move_uci)
                             pgn_board.push_uci(move_uci)
                             turn = "Black" if turn == "White" else "White"
+                            half_move_count += 1
                         selected_square = None
             
             if not running: break
@@ -381,14 +414,16 @@ def play_game(player1, player2, num_games=1, start_fen=None):
                 pygame.display.flip()
 
                 start_time = time.time()
-                move_uci = current_player.get_action(board)
+                temp = 1.0 if half_move_count < TEMP_HALFMOVES else 0.0
+                move_uci = current_player.get_action(board, temp=temp)
                 end_time = time.time()
                 
                 if move_uci:
-                    print(f"{current_player.name} chooses: {move_uci} (took {end_time - start_time:.2f}s)")
+                    # print(f"{current_player.name} chooses: {move_uci} (took {end_time - start_time:.2f}s)")
                     board = board.make_move(move_uci)
                     pgn_board.push_uci(move_uci)
                     turn = "Black" if turn == "White" else "White"
+                    half_move_count += 1
                 else:
                     print("AI failed to find a move.")
                     running = False

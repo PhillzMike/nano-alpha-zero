@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 // --- Add constants for NN input shape ---
 pub const BOARD_SIZE: usize = 64; // 8x8
-pub const NUM_INPUT_PLANES: usize = 19;
+pub const NUM_INPUT_PLANES: usize = 20;
 
 const MAX_MOVES: u16 = 500;
 
@@ -214,15 +214,16 @@ impl PyChessBoard {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (fens, move_counts))]
+    #[pyo3(signature = (fens, move_counts, halfmove_clocks))]
     pub fn batch_to_feature_planes(
         py: Python,
         fens: Vec<String>,
         move_counts: Vec<u16>,
+        halfmove_clocks: Vec<u16>,
     ) -> PyResult<PyObject> {
-        if fens.len() != move_counts.len() {
+        if fens.len() != move_counts.len() || fens.len() != halfmove_clocks.len() {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "FENs and move_counts must have the same length.",
+                "fens, move_counts, and halfmove_clocks must all have the same length.",
             ));
         }
 
@@ -236,15 +237,16 @@ impl PyChessBoard {
 
         // Single-threaded version of the logic
         let all_planes: Vec<f32> = fens
-            .iter() // Changed from .par_iter()
+            .iter()
             .zip(move_counts.iter())
-            .map(|(fen, &mc)| {
+            .zip(halfmove_clocks.iter())
+            .map(|((fen, &mc), &hmc)| {
                 Board::from_str(fen).map(|board| {
                     let py_board = PyChessBoard {
                         board,
                         move_count: mc,
-                        halfmove_clock: 0,            // Unknown for FEN batch
-                        position_history: Vec::new(), // Unknown for FEN batch
+                        halfmove_clock: hmc,
+                        position_history: Vec::new(),
                     };
                     py_board.to_feature_planes()
                 })
@@ -335,6 +337,12 @@ impl PyChessBoard {
         // --- 1 Plane for Move Count ---
         let normalized_move_count = self.move_count as f32 / MAX_MOVES as f32;
         planes[plane_idx] = [[normalized_move_count; 8]; 8];
+        plane_idx += 1;
+
+        // --- 1 Plane for Halfmove Clock (50-move rule proximity) ---
+        // 0.0 = clock just reset, 1.0 = 50-move rule triggers next move
+        let normalized_halfmove_clock = self.halfmove_clock as f32 / 100.0;
+        planes[plane_idx] = [[normalized_halfmove_clock; 8]; 8];
 
         planes
     }

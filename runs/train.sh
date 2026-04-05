@@ -48,7 +48,7 @@ cd ..
 #     --num-actors 8 \
 #     --num-filters 64 \
 #     --num-res-blocks 6 \
-#     --games-per-actor 256 \
+#     --games-per-actor 1024 \
 #     --save-every 200 \
 #     --min-batch-size 5000000 \
 #     --no-save-replay \
@@ -80,7 +80,7 @@ for ((i=1; i<=TOTAL_HOURS; i++)); do
         --min-batch-size 20000 \
         --draw-keep-prob 0.5 \
         --no-save-replay \
-        --run prod-d6f64
+        --run prod-d6f64-v1
 
     echo "----------------------------------------------------------------"
     echo "✅ Iteration $i complete."

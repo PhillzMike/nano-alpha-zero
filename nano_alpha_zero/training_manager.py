@@ -600,7 +600,7 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
             # Sparse: ~20 nonzero entries × 6 bytes = ~120 bytes per entry. (~150× smaller)
             nz_idx = policy.nonzero()[0].astype(np.int16)
             nz_val = policy[nz_idx].copy()  # .copy() to detach from parent array
-            game_histories[i].append((current_board.fen, current_board.move_count, nz_idx, nz_val))
+            game_histories[i].append((current_board.fen, current_board.move_count, current_board.halfmove_clock, nz_idx, nz_val))
 
             # Opening Randomization (First N moves)
             num_random_moves = config.get("opening_random_moves", 0)
@@ -654,8 +654,8 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
                 # Send sparse policies through the queue (~250 bytes vs 18.7KB per move)
                 game_data = []
                 current_value = terminal_value
-                for fen, move_count, nz_i, nz_v in reversed(game_histories[i]):
-                    game_data.append((fen, move_count, nz_i, nz_v, current_value))
+                for fen, move_count, halfmove_clock, nz_i, nz_v in reversed(game_histories[i]):
+                    game_data.append((fen, move_count, halfmove_clock, nz_i, nz_v, current_value))
                     current_value = -current_value
                 data_queue.put(game_data)
                 
@@ -753,10 +753,10 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
         while True:
             try:
                 game_data = data_queue.get_nowait()
-                # Each item is a batched game: list of (fen, move_count, nz_i, nz_v, value)
+                # Each item is a batched game: list of (fen, move_count, halfmove_clock, nz_i, nz_v, value)
                 # Store SPARSE policies in buffer (~300 bytes vs 18.7KB dense per entry)
-                for fen, move_count, nz_i, nz_v, value in game_data:
-                    replay_buffer.add([fen, move_count, nz_i, nz_v, value])
+                for fen, move_count, halfmove_clock, nz_i, nz_v, value in game_data:
+                    replay_buffer.add([fen, move_count, halfmove_clock, nz_i, nz_v, value])
                     new_samples += 1
             except Empty:
                 break
@@ -784,9 +784,9 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
             for i in range(num_updates):
                 update_t0 = time.time() # Bug 3: local timer for each update
                 samples = replay_buffer.sample(batch_size)
-                fen_states, move_counts, nz_indices, nz_values, values = zip(*samples)
+                fen_states, move_counts, halfmove_clocks, nz_indices, nz_values, values = zip(*samples)
 
-                state_array = ChessBoard.batch_to_feature_planes(list(fen_states), list(move_counts))
+                state_array = ChessBoard.batch_to_feature_planes(list(fen_states), list(move_counts), list(halfmove_clocks))
                 # Reconstruct dense policies only for the training batch (512 entries, not 200K)
                 policy_array = np.zeros((batch_size, POLICY_SIZE), dtype=np.float32)
                 for j in range(batch_size):
