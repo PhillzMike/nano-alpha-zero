@@ -397,6 +397,19 @@ impl PyChessBoard {
 }
 
 impl PyChessBoard {
+    pub fn to_feature_planes_f16(&self) -> [[[half::f16; 8]; 8]; NUM_INPUT_PLANES] {
+        let f32_planes = self.to_feature_planes();
+        let mut planes = [[[half::f16::ZERO; 8]; 8]; NUM_INPUT_PLANES];
+        for p in 0..NUM_INPUT_PLANES {
+            for r in 0..8 {
+                for c in 0..8 {
+                    planes[p][r][c] = half::f16::from_f32(f32_planes[p][r][c]);
+                }
+            }
+        }
+        planes
+    }
+
     pub fn get_legal_moves_chess_move(&self) -> Vec<ChessMove> {
         MoveGen::new_legal(&self.board).collect()
     }

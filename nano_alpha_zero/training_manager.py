@@ -150,13 +150,14 @@ class SharedMemoryChannel:
         policy_count = games_per_actor * POLICY_SIZE
         value_count = games_per_actor
         meta_count = 1  # batch size (int32)
-        return (features_count + policy_count + value_count) * 4 + meta_count * 4
+        # features and policy stored as float16 (2 bytes), value/meta as float32/int32 (4 bytes)
+        return (features_count + policy_count) * 2 + value_count * 4 + meta_count * 4
 
     @staticmethod
     def compute_offsets(games_per_actor):
         """Returns byte offsets for each region in the shared memory block."""
-        feat_bytes = games_per_actor * NUM_INPUT_PLANES * 8 * 8 * 4
-        pol_bytes = games_per_actor * POLICY_SIZE * 4
+        feat_bytes = games_per_actor * NUM_INPUT_PLANES * 8 * 8 * 2  # float16
+        pol_bytes = games_per_actor * POLICY_SIZE * 2  # float16
         val_bytes = games_per_actor * 4
         return {
             'features': 0,
@@ -177,11 +178,11 @@ class SharedMemoryChannel:
 
         self.features_view = np.ndarray(
             (games_per_actor, NUM_INPUT_PLANES, 8, 8),
-            dtype=np.float32, buffer=self.shm.buf, offset=offsets['features']
+            dtype=np.float16, buffer=self.shm.buf, offset=offsets['features']
         )
         self.policy_view = np.ndarray(
             (games_per_actor, POLICY_SIZE),
-            dtype=np.float32, buffer=self.shm.buf, offset=offsets['policy']
+            dtype=np.float16, buffer=self.shm.buf, offset=offsets['policy']
         )
         self.value_view = np.ndarray(
             (games_per_actor,),
@@ -220,10 +221,10 @@ class SharedMemoryChannel:
         self._wait_s += time.perf_counter() - t1
 
         self._call_count += 1
-        # if self._call_count % self._log_every == 0:
-        #     avg_write = self._write_s / self._call_count * 1000
-        #     avg_wait = self._wait_s / self._call_count * 1000
-        #     print(f"[Actor {self.actor_id}] write={avg_write:.2f}ms  wait={avg_wait:.2f}ms  total={avg_write+avg_wait:.2f}ms  over {self._call_count} calls")
+        if self._call_count % self._log_every == 0:
+            avg_write = self._write_s / self._call_count * 1000
+            avg_wait = self._wait_s / self._call_count * 1000
+            print(f"[Actor {self.actor_id}] write={avg_write:.2f}ms  wait={avg_wait:.2f}ms  total={avg_write+avg_wait:.2f}ms  over {self._call_count} calls")
 
         # Copy out before next write overwrites them
         policy = self.policy_view[:batch_size].copy()
@@ -269,21 +270,25 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
     _total_batch_collect_s = 0.0
     _total_prep_s = 0.0
     _total_post_s = 0.0
+    _total_post_copy_gpu_s = 0.0
+    _total_post_sync_s = 0.0
+    _total_post_numpy_s = 0.0
+    _total_post_shm_s = 0.0
     _batch_size_counts = {}
     _log_every = 250
 
     # Pre-allocate buffers to avoid per-iteration allocations
     max_batch_sz = num_actors * games_per_actor
-    padded_input = np.empty((max_batch_sz, NUM_INPUT_PLANES, 8, 8), dtype=np.float32)
+    padded_input = np.empty((max_batch_sz, NUM_INPUT_PLANES, 8, 8), dtype=np.float16)
     # Fill entire buffer with padding; active region overwritten each iteration
     padded_input[:] = PADDING_TENSOR_SINGLE
     if device.type == 'cuda':
-        input_pinned = torch.empty(max_batch_sz, NUM_INPUT_PLANES, 8, 8, dtype=torch.float32, pin_memory=True)
-        policy_staging = torch.empty(max_batch_sz, POLICY_SIZE, dtype=torch.float32, pin_memory=True)
+        input_pinned = torch.empty(max_batch_sz, NUM_INPUT_PLANES, 8, 8, dtype=torch.float16, pin_memory=True)
+        policy_staging = torch.empty(max_batch_sz, POLICY_SIZE, dtype=torch.float16, pin_memory=True)
         value_staging = torch.empty(max_batch_sz, 1, dtype=torch.float32, pin_memory=True)
     else:
         input_pinned = None
-        policy_staging = torch.empty(max_batch_sz, POLICY_SIZE, dtype=torch.float32)
+        policy_staging = torch.empty(max_batch_sz, POLICY_SIZE, dtype=torch.float16)
         value_staging = torch.empty(max_batch_sz, 1, dtype=torch.float32)
 
     while not stop_event.is_set():
@@ -354,12 +359,18 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
         # Write results directly to shared memory
         # Key: .float() on GPU is ~0.1ms vs ~25ms on CPU for bf16→f32
         t_post_start = time.perf_counter()
-        policy_staging[:actual_size].copy_(policy[:actual_size].float(), non_blocking=True)
+
+        policy_staging[:actual_size].copy_(policy[:actual_size].half(), non_blocking=True)
         value_staging[:actual_size].copy_(value[:actual_size].float(), non_blocking=True)
+        t_post_copy_gpu = time.perf_counter()
+
         if device.type == 'cuda':
             torch.cuda.synchronize()
+        t_post_sync = time.perf_counter()
+
         policy_np = policy_staging[:actual_size].numpy()
         value_np = value_staging[:actual_size].numpy().reshape(-1)
+        t_post_numpy = time.perf_counter()
 
         offset = 0
         for idx, actor_id in enumerate(ready_actors):
@@ -369,7 +380,13 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
             ch.value_view[:bs] = value_np[offset:offset + bs]
             offset += bs
             response_ready_events[actor_id].set()
-        _total_post_s += time.perf_counter() - t_post_start
+        t_post_shm = time.perf_counter()
+
+        _total_post_s += t_post_shm - t_post_start
+        _total_post_copy_gpu_s  = _total_post_copy_gpu_s  + (t_post_copy_gpu - t_post_start)
+        _total_post_sync_s      = _total_post_sync_s      + (t_post_sync     - t_post_copy_gpu)
+        _total_post_numpy_s     = _total_post_numpy_s     + (t_post_numpy    - t_post_sync)
+        _total_post_shm_s       = _total_post_shm_s       + (t_post_shm      - t_post_numpy)
 
         _infer_call_count += 1
         # if _infer_call_count % _log_every == 0:
@@ -381,6 +398,10 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
         #         f" | prep={_total_prep_s/n*1000:.2f}ms"
         #         f" | forward={_total_forward_s/n*1000:.2f}ms"
         #         f" | post={_total_post_s/n*1000:.2f}ms"
+        #         f"  (copy_gpu={_total_post_copy_gpu_s/n*1000:.2f}ms"
+        #         f"  sync={_total_post_sync_s/n*1000:.2f}ms"
+        #         f"  numpy={_total_post_numpy_s/n*1000:.2f}ms"
+        #         f"  shm_write={_total_post_shm_s/n*1000:.2f}ms)"
         #         f" | batch sizes: {top_sizes}"
         #     )
 

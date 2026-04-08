@@ -23,7 +23,7 @@ cd ..
 
 # export RAYON_NUM_THREADS=1
 python -m nano_alpha_zero.training_manager \
-    --duration 120 \
+    --duration 60 \
     --num-actors 8 \
     --num-filters 64 \
     --num-res-blocks 6 \

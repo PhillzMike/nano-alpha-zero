@@ -61,8 +61,14 @@ impl MCTS {
         num_sims: u32,
         nn_evaluator: PyObject,
     ) -> PyResult<PyObject> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEARCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+        let search_idx = SEARCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        let do_profile = search_idx % 100 == 0;
+
         let batch_size = boards.len();
 
+        let t_init_start = std::time::Instant::now();
         let mut trees: Vec<Vec<Node>> = (0..batch_size)
             .map(|i| {
                 let board: PyRef<PyChessBoard> = boards.get_item(i)?.extract()?;
@@ -82,13 +88,17 @@ impl MCTS {
                 Ok(tree_for_board)
             })
             .collect::<PyResult<Vec<_>>>()?;
+        let t_init = t_init_start.elapsed();
 
+        let t_sims_start = std::time::Instant::now();
         self.batch_process(py, &mut trees, &nn_evaluator, true)?;
 
         for _ in 1..num_sims {
             self.batch_process(py, &mut trees, &nn_evaluator, false)?;
         }
+        let t_sims = t_sims_start.elapsed();
 
+        let t_policy_start = std::time::Instant::now();
         let final_policies: Vec<Vec<f32>> = trees
             .par_iter()
             .map(|tree| {
@@ -135,12 +145,32 @@ impl MCTS {
                 policy
             })
             .collect();
+        let t_policy = t_policy_start.elapsed();
 
+        let t_numpy_start = std::time::Instant::now();
         let final_policies_flat: Vec<f32> = final_policies.into_iter().flatten().collect();
         let py_array = final_policies_flat
             .to_pyarray(py)
             .reshape([batch_size, POLICY_SIZE])?;
-        Ok(py_array.to_object(py))
+        let result = py_array.to_object(py);
+        let t_numpy = t_numpy_start.elapsed();
+
+        if do_profile {
+            let t_total = t_init_start.elapsed();
+            println!(
+                "[Rust MCTS search #{}] total: {:.2}ms  init: {:.2}ms  sims({}): {:.2}ms  final_policy: {:.2}ms  numpy: {:.2}ms  batch={}",
+                search_idx,
+                t_total.as_secs_f64() * 1000.0,
+                t_init.as_secs_f64() * 1000.0,
+                num_sims,
+                t_sims.as_secs_f64() * 1000.0,
+                t_policy.as_secs_f64() * 1000.0,
+                t_numpy.as_secs_f64() * 1000.0,
+                batch_size,
+            );
+        }
+
+        Ok(result)
     }
 }
 
@@ -214,28 +244,28 @@ impl MCTS {
             t_expansion = t_expansion_start.elapsed();
         }
 
-        // use std::sync::atomic::{AtomicUsize, Ordering};
-        // static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
-        // let count = CALL_COUNT.fetch_add(1, Ordering::Relaxed);
-        // if count % 1000 == 0 {
-        //     println!("[Rust MCTS Profiling] batch_process total: {:.2}ms (selection: {:.2}ms, prepare_nn: {:.2}ms, nnet_predict (python+IPC wait): {:.2}ms, expansion/backprop: {:.2}ms)",
-        //         t_start.elapsed().as_secs_f64() * 1000.0,
-        //         t_selection.as_secs_f64() * 1000.0,
-        //         t_prepare.as_secs_f64() * 1000.0,
-        //         t_nn.as_secs_f64() * 1000.0,
-        //         t_expansion.as_secs_f64() * 1000.0
-        //     );
-        // }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = CALL_COUNT.fetch_add(1, Ordering::Relaxed);
+        if count % 1000 == 0 {
+            println!("[Rust MCTS Profiling] batch_process total: {:.2}ms (selection: {:.2}ms, prepare_nn: {:.2}ms, nnet_predict (python+IPC wait): {:.2}ms, expansion/backprop: {:.2}ms)",
+                t_start.elapsed().as_secs_f64() * 1000.0,
+                t_selection.as_secs_f64() * 1000.0,
+                t_prepare.as_secs_f64() * 1000.0,
+                t_nn.as_secs_f64() * 1000.0,
+                t_expansion.as_secs_f64() * 1000.0
+            );
+        }
 
         Ok(())
     }
 
-    /// OPTIMIZED: Flattens the new 3D array from to_feature_planes
-    fn prepare_nn_batch(&self, nn_batch: &[(usize, usize)], trees: &[Vec<Node>]) -> Vec<f32> {
+    /// Flattens feature planes as f16 to avoid conversion cost on the Python side.
+    fn prepare_nn_batch(&self, nn_batch: &[(usize, usize)], trees: &[Vec<Node>]) -> Vec<half::f16> {
         let total_floats = nn_batch.len() * NUM_INPUT_PLANES * BOARD_SIZE;
         let mut flat_states = Vec::with_capacity(total_floats);
         for &(tree_idx, leaf_idx) in nn_batch {
-            let planes = trees[tree_idx][leaf_idx].state.to_feature_planes();
+            let planes = trees[tree_idx][leaf_idx].state.to_feature_planes_f16();
             for p in 0..NUM_INPUT_PLANES {
                 for r in 0..8 {
                     flat_states.extend_from_slice(&planes[p][r]);
@@ -402,24 +432,51 @@ impl MCTS {
         }
     }
 
-    /// OPTIMIZED: Returns a flat Vec<f32> for policies to reduce allocations
     fn nnet_predict(
         &self,
         py: Python,
         nn_evaluator: &PyObject,
         batch_size: usize,
-        flat_planes: &[f32],
+        flat_planes: &[half::f16],
     ) -> PyResult<(Vec<f32>, Vec<f32>)> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NN_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        let nn_idx = NN_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
+        let do_profile = nn_idx % 1000 == 0;
+
+        let t0 = std::time::Instant::now();
+
         let py_array = flat_planes.to_pyarray(py);
+        let t_to_pyarray = t0.elapsed();
+
         let reshaped_array = py_array.reshape([batch_size, NUM_INPUT_PLANES, 8, 8])?;
+        let t_reshape = t0.elapsed();
+
         let result = nn_evaluator.call1(py, (reshaped_array,))?;
+        let t_call = t0.elapsed();
+
         let result_tuple: &PyTuple = result.as_ref(py).downcast()?;
-
-        let policies_array: PyReadonlyArrayDyn<f32> = result_tuple.get_item(0)?.extract()?;
+        let policies_array: PyReadonlyArrayDyn<half::f16> = result_tuple.get_item(0)?.extract()?;
         let values_array: PyReadonlyArrayDyn<f32> = result_tuple.get_item(1)?.extract()?;
+        let t_extract = t0.elapsed();
 
-        let policies = policies_array.as_slice()?.to_vec();
+        let policies: Vec<f32> = policies_array.as_slice()?.iter().map(|x| x.to_f32()).collect();
         let values = values_array.as_slice()?.to_vec();
+        let t_copy = t0.elapsed();
+
+        if do_profile {
+            // println!(
+            //     "[nnet_predict #{}] total: {:.2}ms  to_pyarray: {:.2}ms  reshape: {:.2}ms  call1(IPC+GPU): {:.2}ms  extract: {:.2}ms  copy: {:.2}ms  batch={}",
+            //     nn_idx,
+            //     t_copy.as_secs_f64() * 1000.0,
+            //     t_to_pyarray.as_secs_f64() * 1000.0,
+            //     (t_reshape - t_to_pyarray).as_secs_f64() * 1000.0,
+            //     (t_call - t_reshape).as_secs_f64() * 1000.0,
+            //     (t_extract - t_call).as_secs_f64() * 1000.0,
+            //     (t_copy - t_extract).as_secs_f64() * 1000.0,
+            //     batch_size,
+            // );
+        }
 
         Ok((policies, values))
     }
