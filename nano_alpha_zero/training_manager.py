@@ -221,10 +221,10 @@ class SharedMemoryChannel:
         self._wait_s += time.perf_counter() - t1
 
         self._call_count += 1
-        if self._call_count % self._log_every == 0:
-            avg_write = self._write_s / self._call_count * 1000
-            avg_wait = self._wait_s / self._call_count * 1000
-            print(f"[Actor {self.actor_id}] write={avg_write:.2f}ms  wait={avg_wait:.2f}ms  total={avg_write+avg_wait:.2f}ms  over {self._call_count} calls")
+        # if self._call_count % self._log_every == 0:
+        #     avg_write = self._write_s / self._call_count * 1000
+        #     avg_wait = self._wait_s / self._call_count * 1000
+        #     print(f"[Actor {self.actor_id}] write={avg_write:.2f}ms  wait={avg_wait:.2f}ms  total={avg_write+avg_wait:.2f}ms  over {self._call_count} calls")
 
         # Copy out before next write overwrites them
         policy = self.policy_view[:batch_size].copy()

@@ -23,8 +23,8 @@ import time
 
 # ── Sweep configuration ───────────────────────────────────────────────────────
 # Wide initial sweep defaults
-ACTORS_LIST     = [2, 4, 8, 16]
-GAMES_LIST      = [128, 256, 512, 1024, 2048]
+ACTORS_LIST     = [8, 16]
+GAMES_LIST      = [512, 1024, 2048]
 
 # Narrow follow-up sweep defaults (based on initial sweep results)
 NARROW_ACTORS_LIST = [6, 7, 8, 9, 10, 12]

@@ -10,10 +10,13 @@ use rayon::prelude::*;
 use std::ops::Deref;
 
 pub struct Node {
-    state: PyChessBoard,
+    // Board state is lazily initialised: None for all nodes except the root
+    // until they are first visited by selection. This avoids calling
+    // make_chess_move for children that are never explored.
+    state: Option<PyChessBoard>,
     player: Player,
     prior: f32,
-    gumbel_noise: f32, // Added for Gumbel MCTS
+    gumbel_noise: f32,
     value: f32,
     visits: u32,
     action: Option<ChessMove>,
@@ -73,7 +76,7 @@ impl MCTS {
             .map(|i| {
                 let board: PyRef<PyChessBoard> = boards.get_item(i)?.extract()?;
                 let root = Node {
-                    state: board.deref().clone(),
+                    state: Some(board.deref().clone()),
                     player: board.turn(),
                     prior: 0.0,
                     gumbel_noise: 0.0,
@@ -83,7 +86,7 @@ impl MCTS {
                     children: None,
                     parent: None,
                 };
-                let mut tree_for_board = Vec::with_capacity((num_sims as f32 * 1.1) as usize);
+                let mut tree_for_board = Vec::with_capacity(num_sims as usize * 50 + 1);
                 tree_for_board.push(root);
                 Ok(tree_for_board)
             })
@@ -155,20 +158,20 @@ impl MCTS {
         let result = py_array.to_object(py);
         let t_numpy = t_numpy_start.elapsed();
 
-        if do_profile {
-            let t_total = t_init_start.elapsed();
-            println!(
-                "[Rust MCTS search #{}] total: {:.2}ms  init: {:.2}ms  sims({}): {:.2}ms  final_policy: {:.2}ms  numpy: {:.2}ms  batch={}",
-                search_idx,
-                t_total.as_secs_f64() * 1000.0,
-                t_init.as_secs_f64() * 1000.0,
-                num_sims,
-                t_sims.as_secs_f64() * 1000.0,
-                t_policy.as_secs_f64() * 1000.0,
-                t_numpy.as_secs_f64() * 1000.0,
-                batch_size,
-            );
-        }
+        // if do_profile {
+        //     let t_total = t_init_start.elapsed();
+        //     println!(
+        //         "[Rust MCTS search #{}] total: {:.2}ms  init: {:.2}ms  sims({}): {:.2}ms  final_policy: {:.2}ms  numpy: {:.2}ms  batch={}",
+        //         search_idx,
+        //         t_total.as_secs_f64() * 1000.0,
+        //         t_init.as_secs_f64() * 1000.0,
+        //         num_sims,
+        //         t_sims.as_secs_f64() * 1000.0,
+        //         t_policy.as_secs_f64() * 1000.0,
+        //         t_numpy.as_secs_f64() * 1000.0,
+        //         batch_size,
+        //     );
+        // }
 
         Ok(result)
     }
@@ -185,7 +188,7 @@ impl MCTS {
         let t_start = std::time::Instant::now();
 
         let selections: Vec<(usize, usize)> = trees
-            .par_iter()
+            .par_iter_mut()
             .enumerate()
             .map(|(tree_idx, tree)| {
                 let leaf_idx = self.selection(tree);
@@ -198,7 +201,8 @@ impl MCTS {
         let mut terminal_nodes: Vec<(usize, usize)> = Vec::new();
 
         for &(tree_idx, leaf_idx) in &selections {
-            if trees[tree_idx][leaf_idx].state.get_game_status() == GameStatus::Ongoing {
+            let status = trees[tree_idx][leaf_idx].state.as_ref().unwrap().get_game_status();
+            if status == GameStatus::Ongoing {
                 nn_batch.push((tree_idx, leaf_idx));
             } else {
                 terminal_nodes.push((tree_idx, leaf_idx));
@@ -206,7 +210,7 @@ impl MCTS {
         }
 
         for (tree_idx, leaf_idx) in terminal_nodes {
-            let reward = self.to_reward(trees[tree_idx][leaf_idx].state.get_game_status());
+            let reward = self.to_reward(trees[tree_idx][leaf_idx].state.as_ref().unwrap().get_game_status());
             self.backpropagation(&mut trees[tree_idx], leaf_idx, reward);
         }
 
@@ -246,16 +250,16 @@ impl MCTS {
 
         use std::sync::atomic::{AtomicUsize, Ordering};
         static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
-        let count = CALL_COUNT.fetch_add(1, Ordering::Relaxed);
-        if count % 1000 == 0 {
-            println!("[Rust MCTS Profiling] batch_process total: {:.2}ms (selection: {:.2}ms, prepare_nn: {:.2}ms, nnet_predict (python+IPC wait): {:.2}ms, expansion/backprop: {:.2}ms)",
-                t_start.elapsed().as_secs_f64() * 1000.0,
-                t_selection.as_secs_f64() * 1000.0,
-                t_prepare.as_secs_f64() * 1000.0,
-                t_nn.as_secs_f64() * 1000.0,
-                t_expansion.as_secs_f64() * 1000.0
-            );
-        }
+        // let count = CALL_COUNT.fetch_add(1, Ordering::Relaxed);
+        // if count % 1000 == 0 {
+        //     println!("[Rust MCTS Profiling] batch_process total: {:.2}ms (selection: {:.2}ms, prepare_nn: {:.2}ms, nnet_predict (python+IPC wait): {:.2}ms, expansion/backprop: {:.2}ms)",
+        //         t_start.elapsed().as_secs_f64() * 1000.0,
+        //         t_selection.as_secs_f64() * 1000.0,
+        //         t_prepare.as_secs_f64() * 1000.0,
+        //         t_nn.as_secs_f64() * 1000.0,
+        //         t_expansion.as_secs_f64() * 1000.0
+        //     );
+        // }
 
         Ok(())
     }
@@ -265,7 +269,7 @@ impl MCTS {
         let total_floats = nn_batch.len() * NUM_INPUT_PLANES * BOARD_SIZE;
         let mut flat_states = Vec::with_capacity(total_floats);
         for &(tree_idx, leaf_idx) in nn_batch {
-            let planes = trees[tree_idx][leaf_idx].state.to_feature_planes_f16();
+            let planes = trees[tree_idx][leaf_idx].state.as_ref().unwrap().to_feature_planes_f16();
             for p in 0..NUM_INPUT_PLANES {
                 for r in 0..8 {
                     flat_states.extend_from_slice(&planes[p][r]);
@@ -275,13 +279,30 @@ impl MCTS {
         flat_states
     }
 
-    fn selection(&self, tree: &[Node]) -> usize {
+    fn selection(&self, tree: &mut Vec<Node>) -> usize {
         let mut current_idx = 0;
-        while let Some(children) = &tree[current_idx].children {
-            if children.is_empty() {
-                break;
+        loop {
+            // Check for children without holding a borrow across the lazy-init below.
+            {
+                let node = &tree[current_idx];
+                match &node.children {
+                    None => break,
+                    Some(c) if c.is_empty() => break,
+                    Some(_) => {}
+                }
             }
+
             current_idx = self.get_best_child(tree, current_idx);
+
+            // Lazy board state: compute from parent + action on first visit.
+            // Invariant: every ancestor of current_idx already has state = Some,
+            // so parent_idx's state is always initialised here.
+            if tree[current_idx].state.is_none() {
+                let parent_idx = tree[current_idx].parent.unwrap();
+                let mv = tree[current_idx].action.unwrap();
+                let new_state = tree[parent_idx].state.as_ref().unwrap().make_chess_move(mv);
+                tree[current_idx].state = Some(new_state);
+            }
         }
         current_idx
     }
@@ -293,22 +314,32 @@ impl MCTS {
         policy: &[f32],
         add_dirichlet_noise: bool,
     ) -> PyResult<()> {
-        let legal_moves = tree[leaf_idx].state.get_legal_moves_chess_move();
-        let mut legal_move_probs = Vec::new();
-        let mut sum_legal_probs = 0.0;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static EXP_COUNT:  AtomicU64 = AtomicU64::new(0);
+        static NS_LEGAL:   AtomicU64 = AtomicU64::new(0);
+        static NS_POLICY:  AtomicU64 = AtomicU64::new(0);
+        static NS_NOISE:   AtomicU64 = AtomicU64::new(0);
+        static NS_PUSH:    AtomicU64 = AtomicU64::new(0);
 
+        let t0 = std::time::Instant::now();
+
+        let legal_moves = tree[leaf_idx].state.as_ref().unwrap().get_legal_moves_chess_move();
+        let t_legal = t0.elapsed().as_nanos() as u64;
+
+        let mut legal_move_probs = Vec::with_capacity(legal_moves.len());
+        let mut sum_legal_probs = 0.0;
         for mv in &legal_moves {
             let move_idx = move_to_index(mv, tree[leaf_idx].player);
             let prob = policy[move_idx];
             legal_move_probs.push(prob);
             sum_legal_probs += prob;
         }
-
         if sum_legal_probs > 0.0 {
             for p in &mut legal_move_probs {
                 *p /= sum_legal_probs;
             }
         }
+        let t_policy = t0.elapsed().as_nanos() as u64;
 
         if add_dirichlet_noise && !self.use_gumbel && legal_moves.len() > 1 {
             let dirichlet =
@@ -321,8 +352,7 @@ impl MCTS {
 
         let mut children_indices = Vec::with_capacity(legal_moves.len());
         let parent_player = tree[leaf_idx].player;
-        
-        // Gumbel noise sampling if at root
+
         let mut gumbel_noises = Vec::new();
         if self.use_gumbel && leaf_idx == 0 {
             use rand_distr::Gumbel;
@@ -334,14 +364,18 @@ impl MCTS {
         } else {
             gumbel_noises = vec![0.0; legal_moves.len()];
         }
+        let t_noise = t0.elapsed().as_nanos() as u64;
+
+        let mut ns_push = 0u64;
 
         for (j, mv) in legal_moves.into_iter().enumerate() {
-            let prior = legal_move_probs[j];
-            let new_state = tree[leaf_idx].state.make_chess_move(mv);
+            let tp = std::time::Instant::now();
+            // Board state is NOT computed here — it is lazily initialised in
+            // selection the first time this child is actually visited.
             let child_node = Node {
-                state: new_state,
+                state: None,
                 player: parent_player.opponent(),
-                prior,
+                prior: legal_move_probs[j],
                 gumbel_noise: gumbel_noises[j],
                 value: 0.0,
                 visits: 0,
@@ -352,8 +386,28 @@ impl MCTS {
             let new_node_idx = tree.len();
             tree.push(child_node);
             children_indices.push(new_node_idx);
+            ns_push += tp.elapsed().as_nanos() as u64;
         }
         tree[leaf_idx].children = Some(children_indices);
+
+        NS_LEGAL.fetch_add(t_legal, Ordering::Relaxed);
+        NS_POLICY.fetch_add(t_policy - t_legal, Ordering::Relaxed);
+        NS_NOISE.fetch_add(t_noise - t_policy, Ordering::Relaxed);
+        NS_PUSH.fetch_add(ns_push, Ordering::Relaxed);
+
+        // let count = EXP_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        // if count % 500_000 == 0 {
+        //     let n = count as f64;
+        //     println!(
+        //         "[expansion #{}] avg per call: legal_moves={:.1}μs  policy_lookup={:.1}μs  noise={:.1}μs  push={:.1}μs",
+        //         count,
+        //         NS_LEGAL.load(Ordering::Relaxed) as f64 / n / 1_000.0,
+        //         NS_POLICY.load(Ordering::Relaxed) as f64 / n / 1_000.0,
+        //         NS_NOISE.load(Ordering::Relaxed) as f64 / n / 1_000.0,
+        //         NS_PUSH.load(Ordering::Relaxed) as f64 / n / 1_000.0,
+        //     );
+        // }
+
         Ok(())
     }
 
