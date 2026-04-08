@@ -407,8 +407,9 @@ def logging_process(log_queue, stop_event, config):
     white_first_moves = Counter()
     black_first_moves = Counter()
 
+    persist_stats = not config.get("no_wandb", False)
     wandb_id = None
-    if os.path.exists(stats_path):
+    if persist_stats and os.path.exists(stats_path):
         try:
             with open(stats_path, 'rb') as f:
                 saved_stats = pickle.load(f)
@@ -516,26 +517,27 @@ def logging_process(log_queue, stop_event, config):
     print(f"[Logger] Total individual moves generated across all active boards: {total_moves_played}")
     print(f"[Logger] Checkmates: {total_checkmates}, Stalemates: {total_stalemates}, MaxMove: {total_draw_max_moves}, 50Move: {total_draw_fifty_moves}, 3Fold: {total_draw_threefold}, Material: {total_draw_material}")
     
-    # Save statistics for resume
-    try:
-        saved_stats = {
-            'total_checkmates': total_checkmates,
-            'total_stalemates': total_stalemates,
-            'total_draw_max_moves': total_draw_max_moves,
-            'total_draw_fifty_moves': total_draw_fifty_moves,
-            'total_draw_threefold': total_draw_threefold,
-            'total_draw_material': total_draw_material,
-            'total_draws_other': total_draws_other,
-            'total_moves_played': total_moves_played,
-            'white_first_moves': white_first_moves,
-            'black_first_moves': black_first_moves,
-            'wandb_id': wandb_id,
-        }
-        with open(stats_path, 'wb') as f:
-            pickle.dump(saved_stats, f)
-        print(f"[Logger] Saved persistent statistics to {stats_path}")
-    except Exception as e:
-        print(f"[Logger] Error saving stats to {stats_path}: {e}")
+    # Save statistics for resume (skipped when --no-wandb for clean benchmark runs)
+    if persist_stats:
+        try:
+            saved_stats = {
+                'total_checkmates': total_checkmates,
+                'total_stalemates': total_stalemates,
+                'total_draw_max_moves': total_draw_max_moves,
+                'total_draw_fifty_moves': total_draw_fifty_moves,
+                'total_draw_threefold': total_draw_threefold,
+                'total_draw_material': total_draw_material,
+                'total_draws_other': total_draws_other,
+                'total_moves_played': total_moves_played,
+                'white_first_moves': white_first_moves,
+                'black_first_moves': black_first_moves,
+                'wandb_id': wandb_id,
+            }
+            with open(stats_path, 'wb') as f:
+                pickle.dump(saved_stats, f)
+            print(f"[Logger] Saved persistent statistics to {stats_path}")
+        except Exception as e:
+            print(f"[Logger] Error saving stats to {stats_path}: {e}")
 
     if wandb_run:
         wandb_run.finish()
