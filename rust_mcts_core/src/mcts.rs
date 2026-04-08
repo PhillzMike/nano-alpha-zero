@@ -201,7 +201,9 @@ impl MCTS {
         let mut terminal_nodes: Vec<(usize, usize)> = Vec::new();
 
         for &(tree_idx, leaf_idx) in &selections {
-            let status = trees[tree_idx][leaf_idx].state.as_ref().unwrap().get_game_status();
+            let state = trees[tree_idx][leaf_idx].state.as_ref().unwrap();
+            let status = state.get_game_status();
+            // (terminal detection confirmed working — verbose prints removed)
             if status == GameStatus::Ongoing {
                 nn_batch.push((tree_idx, leaf_idx));
             } else {
@@ -224,27 +226,37 @@ impl MCTS {
             t_prepare = t_prepare_start.elapsed();
 
             let t_nn_start = std::time::Instant::now();
-            let (policies, values) =
+            let (result_obj, values) =
                 self.nnet_predict(py, nn_evaluator, nn_batch.len(), &flat_states)?;
             t_nn = t_nn_start.elapsed();
 
             let t_expansion_start = std::time::Instant::now();
-            // OPTIMIZED: Use a flat policies vec to reduce allocations
-            let mut expansion_data: Vec<Option<(&[f32], f32, usize)>> = vec![None; trees.len()];
-            for (i, (tree_idx, leaf_idx)) in nn_batch.into_iter().enumerate() {
-                let policy_slice = &policies[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
-                expansion_data[tree_idx] = Some((policy_slice, values[i], leaf_idx));
-            }
+            // Zero-copy: borrow the policy slice directly from the Python array.
+            // result_obj keeps the tuple alive for the duration of this block.
+            {
+                let result_ref = result_obj.as_ref(py);
+                let result_tuple: &PyTuple = result_ref.downcast()?;
+                let policies_array: PyReadonlyArrayDyn<half::f16> =
+                    result_tuple.get_item(0)?.extract()?;
+                let policies_slice: &[half::f16] = policies_array.as_slice()?;
 
-            trees.par_iter_mut().zip(expansion_data).try_for_each(
-                |(tree, data_opt)| -> PyResult<()> {
-                    if let Some((policy, value, leaf_idx)) = data_opt {
-                        self.expansion(tree, leaf_idx, policy, add_dirichlet_noise)?;
-                        self.backpropagation(tree, leaf_idx, value);
-                    }
-                    Ok(())
-                },
-            )?;
+                let mut expansion_data: Vec<Option<(&[half::f16], f32, usize)>> =
+                    vec![None; trees.len()];
+                for (i, (tree_idx, leaf_idx)) in nn_batch.into_iter().enumerate() {
+                    let policy_chunk = &policies_slice[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
+                    expansion_data[tree_idx] = Some((policy_chunk, values[i], leaf_idx));
+                }
+
+                trees.par_iter_mut().zip(expansion_data).try_for_each(
+                    |(tree, data_opt)| -> PyResult<()> {
+                        if let Some((policy, value, leaf_idx)) = data_opt {
+                            self.expansion(tree, leaf_idx, policy, add_dirichlet_noise)?;
+                            self.backpropagation(tree, leaf_idx, value);
+                        }
+                        Ok(())
+                    },
+                )?;
+            } // policies_array, result_tuple, result_ref drop here (after par_iter_mut finishes)
             t_expansion = t_expansion_start.elapsed();
         }
 
@@ -300,7 +312,8 @@ impl MCTS {
             if tree[current_idx].state.is_none() {
                 let parent_idx = tree[current_idx].parent.unwrap();
                 let mv = tree[current_idx].action.unwrap();
-                let new_state = tree[parent_idx].state.as_ref().unwrap().make_chess_move(mv);
+                let parent_state = tree[parent_idx].state.as_ref().unwrap();
+                let new_state = parent_state.make_chess_move(mv);
                 tree[current_idx].state = Some(new_state);
             }
         }
@@ -311,7 +324,7 @@ impl MCTS {
         &self,
         tree: &mut Vec<Node>,
         leaf_idx: usize,
-        policy: &[f32],
+        policy: &[half::f16],
         add_dirichlet_noise: bool,
     ) -> PyResult<()> {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -330,7 +343,7 @@ impl MCTS {
         let mut sum_legal_probs = 0.0;
         for mv in &legal_moves {
             let move_idx = move_to_index(mv, tree[leaf_idx].player);
-            let prob = policy[move_idx];
+            let prob = policy[move_idx].to_f32();
             legal_move_probs.push(prob);
             sum_legal_probs += prob;
         }
@@ -486,13 +499,16 @@ impl MCTS {
         }
     }
 
+    /// Calls the Python nn_evaluator and returns (raw_result, values).
+    /// The raw_result keeps the numpy arrays alive; the caller extracts the policy
+    /// slice directly from it to avoid any allocation or conversion.
     fn nnet_predict(
         &self,
         py: Python,
         nn_evaluator: &PyObject,
         batch_size: usize,
         flat_planes: &[half::f16],
-    ) -> PyResult<(Vec<f32>, Vec<f32>)> {
+    ) -> PyResult<(PyObject, Vec<f32>)> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NN_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
         let nn_idx = NN_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -509,30 +525,31 @@ impl MCTS {
         let result = nn_evaluator.call1(py, (reshaped_array,))?;
         let t_call = t0.elapsed();
 
-        let result_tuple: &PyTuple = result.as_ref(py).downcast()?;
-        let policies_array: PyReadonlyArrayDyn<half::f16> = result_tuple.get_item(0)?.extract()?;
-        let values_array: PyReadonlyArrayDyn<f32> = result_tuple.get_item(1)?.extract()?;
+        // Extract only values (batch_size floats — negligible copy).
+        // Policies are left in the Python array; the caller reads them zero-copy.
+        let values = {
+            let result_ref = result.as_ref(py);
+            let result_tuple: &PyTuple = result_ref.downcast()?;
+            let values_array: PyReadonlyArrayDyn<f32> = result_tuple.get_item(1)?.extract()?;
+            values_array.as_slice()?.to_vec()
+            // All borrows of result dropped here so we can move result below.
+        };
         let t_extract = t0.elapsed();
-
-        let policies: Vec<f32> = policies_array.as_slice()?.iter().map(|x| x.to_f32()).collect();
-        let values = values_array.as_slice()?.to_vec();
-        let t_copy = t0.elapsed();
 
         if do_profile {
             // println!(
-            //     "[nnet_predict #{}] total: {:.2}ms  to_pyarray: {:.2}ms  reshape: {:.2}ms  call1(IPC+GPU): {:.2}ms  extract: {:.2}ms  copy: {:.2}ms  batch={}",
+            //     "[nnet_predict #{}] total: {:.2}ms  to_pyarray: {:.2}ms  reshape: {:.2}ms  call1(IPC+GPU): {:.2}ms  extract_values: {:.2}ms  batch={}",
             //     nn_idx,
-            //     t_copy.as_secs_f64() * 1000.0,
+            //     t_extract.as_secs_f64() * 1000.0,
             //     t_to_pyarray.as_secs_f64() * 1000.0,
             //     (t_reshape - t_to_pyarray).as_secs_f64() * 1000.0,
             //     (t_call - t_reshape).as_secs_f64() * 1000.0,
             //     (t_extract - t_call).as_secs_f64() * 1000.0,
-            //     (t_copy - t_extract).as_secs_f64() * 1000.0,
             //     batch_size,
             // );
         }
 
-        Ok((policies, values))
+        Ok((result, values))
     }
 
     fn to_reward(&self, status: GameStatus) -> f32 {
