@@ -41,7 +41,7 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # --- Agent Configurations ---
 AI_AGENT_CONFIGS = {
      "prod_d6f64_v1": {
-        "model_path": "./checkpoints/prod-d6f64-v1/model_805893.pt",
+        "model_path": "./checkpoints/prod-d6f64-v1/model_2200000.pt",
         "num_simulations": 800,
         "num_filters": 64,
         "num_residual_blocks": 6,
@@ -53,11 +53,11 @@ AI_AGENT_CONFIGS = {
             "c_visit": 50.0,
             "c_scale": 1.0,
         },
-        "display_name": "Prod d6f64 v1 (step 805893, 800 sims)"
+        "display_name": "Prod d6f64 v1 (step 2200000, 800 sims)"
     },
      "prod_d6f64_v1_deep": {
-        "model_path": "./checkpoints/prod-d6f64-v1/model_805893.pt",
-        "num_simulations": 10000,
+        "model_path": "./checkpoints/prod-d6f64-v1/model_1400000.pt",
+        "num_simulations": 800,
         "num_filters": 64,
         "num_residual_blocks": 6,
         "mcts_args": {
@@ -68,7 +68,7 @@ AI_AGENT_CONFIGS = {
             "c_visit": 50.0,
             "c_scale": 1.0,
         },
-        "display_name": "Prod d6f64 v1 (step 805893, 50000 sims)"
+        "display_name": "Prod d6f64 v1 (step 1400000, 800 sims)"
     },
     "prod_d6f64_latest": {
         "model_path": "./checkpoints/prod-d6f64/model_936850.pt",

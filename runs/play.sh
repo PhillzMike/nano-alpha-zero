@@ -16,7 +16,7 @@ fi
 # This is crucial for performance and correctness
 echo "Building Rust MCTS core..."
 cd rust_mcts_core
-maturin develop --release
+maturin develop --release -- -A warnings
 cd ..
 
 # Run the interactive play script

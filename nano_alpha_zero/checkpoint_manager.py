@@ -10,10 +10,14 @@ def setup_default_logging():
 setup_default_logging()
 logger = logging.getLogger(__name__)
 
+MILESTONE_INTERVAL = 200_000  # keep every checkpoint whose step is a multiple of this
+
 def cleanup_old_files(checkpoint_dir, max_keep=5, max_replay_keep=1):
     """
     Prunes old checkpoints keeping only the `max_keep` most recent ones,
-    and prunes old replay buffers keeping only the `max_replay_keep` most recent.
+    plus any milestone checkpoint whose step is divisible by MILESTONE_INTERVAL
+    (so older versions of the agent are preserved for self-play evaluation).
+    Replay buffers: keeps only the `max_replay_keep` most recent.
     """
     if not os.path.exists(checkpoint_dir):
         return
@@ -28,10 +32,13 @@ def cleanup_old_files(checkpoint_dir, max_keep=5, max_replay_keep=1):
                 steps.append(step)
             except (ValueError, IndexError):
                 pass
-        
+
         steps.sort(reverse=True)
-        steps_to_remove = steps[max_keep:]
-        
+        steps_to_remove = [
+            s for s in steps[max_keep:]
+            if s % MILESTONE_INTERVAL != 0
+        ]
+
         for step in steps_to_remove:
             for prefix, ext in [("model", "pt"), ("optim", "pt"), ("meta", "json")]:
                 filepath = os.path.join(checkpoint_dir, f"{prefix}_{step:06d}.{ext}")
