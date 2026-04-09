@@ -313,7 +313,7 @@ class NNEvaluator:
         policy = policy.cpu()
         value = value.cpu()
 
-        policy = policy.to(torch.float32)
+        policy = policy.to(torch.float16)
         value = value.to(torch.float32)
 
         return policy.numpy(), value.numpy()
