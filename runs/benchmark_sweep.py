@@ -2,7 +2,8 @@
 """
 Throughput sweep: num_actors × games_per_actor.
 
-Measures moves/60s for each combination and prints a sorted leaderboard.
+Measures moves/s for each combination across multiple trials and prints a
+ranked leaderboard with mean ± std.
 
 CUDA graph warmup: torch.compile(max-autotune) compiles on first call for each
 unique batch shape and caches to disk (~/.cache/torch/inductor/). The script
@@ -24,14 +25,15 @@ import time
 # ── Sweep configuration ───────────────────────────────────────────────────────
 # Wide initial sweep defaults
 ACTORS_LIST     = [8, 16]
-GAMES_LIST      = [512, 1024, 2048]
+GAMES_LIST      = [1024, 2048]
 
 # Narrow follow-up sweep defaults (based on initial sweep results)
 NARROW_ACTORS_LIST = [6, 7, 8, 9, 10, 12]
-NARROW_GAMES_LIST  = [512, 1024, 2048]
+NARROW_GAMES_LIST  = [1024, 2048]
 
 WARMUP_SECS     = 90   # long enough for inductor to compile all shapes
 BENCH_SECS      = 60
+NUM_TRIALS      = 1
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -109,13 +111,15 @@ def main():
         games_list  = GAMES_LIST
 
     print(f"Benchmark sweep  |  model: {num_filters}f × {num_res_blocks}b  |  "
-          f"warmup={WARMUP_SECS}s  bench={BENCH_SECS}s")
+          f"warmup={WARMUP_SECS}s  bench={BENCH_SECS}s × {NUM_TRIALS} trials")
     print(f"Actors: {actors_list}")
     print(f"Games/actor: {games_list}")
-    total_runs = len(games_list) + len(actors_list) * len(games_list)
-    print(f"Total runs: {len(games_list)} warmups + {len(actors_list)*len(games_list)} benchmarks\n")
+    n_combos = len(actors_list) * len(games_list)
+    total_runs = len(games_list) + n_combos * NUM_TRIALS
+    print(f"Total runs: {len(games_list)} warmups + {n_combos} combos × {NUM_TRIALS} trials = {total_runs}\n")
 
-    results = []
+    # keyed by (actors, games) → list of moves/s across trials
+    trial_results: dict[tuple[int, int], list[float]] = {}
     run_index = 0
 
     for games in games_list:
@@ -131,40 +135,45 @@ def main():
 
         # ── Benchmarks ─────────────────────────────────────────────────────────
         for actors in actors_list:
-            run_index += 1
-            print(f"[{run_index}/{total_runs}] BENCH   actors={actors:>2}  games={games:>4}  ...",
-                  end="  ", flush=True)
-            moves, calls, elapsed = run(actors, games, BENCH_SECS,
-                                        num_filters, num_res_blocks, "bench")
-            if moves is not None:
-                # Actor search calls × games_per_actor = ground-truth moves
-                expected = calls * games
-                moves_s = moves / BENCH_SECS
-                print(f"{moves:>10,} moves  ({moves_s:>6.0f}/s)  "
-                      f"[calls×games={expected:,}]  {elapsed:.0f}s")
-                results.append({
-                    "moves":   moves,
-                    "actors":  actors,
-                    "games":   games,
-                    "moves_s": moves_s,
-                    "calls":   calls,
-                })
-            else:
-                print("FAILED")
+            key = (actors, games)
+            trial_results[key] = []
+            for trial in range(1, NUM_TRIALS + 1):
+                run_index += 1
+                print(f"[{run_index}/{total_runs}] BENCH   actors={actors:>2}  games={games:>4}  "
+                      f"trial={trial}/{NUM_TRIALS}  ...", end="  ", flush=True)
+                moves, calls, elapsed = run(actors, games, BENCH_SECS,
+                                            num_filters, num_res_blocks, "bench")
+                if moves is not None:
+                    moves_s = moves / BENCH_SECS
+                    trial_results[key].append(moves_s)
+                    print(f"{moves:>10,} moves  ({moves_s:>6.0f}/s)  {elapsed:.0f}s")
+                else:
+                    print("FAILED")
 
     # ── Leaderboard ────────────────────────────────────────────────────────────
-    results.sort(key=lambda r: r["moves"], reverse=True)
+    import statistics
 
-    width = 62
+    summary = []
+    for (actors, games), samples in trial_results.items():
+        if not samples:
+            continue
+        mean = statistics.mean(samples)
+        std  = statistics.stdev(samples) if len(samples) > 1 else 0.0
+        summary.append({"actors": actors, "games": games, "mean": mean, "std": std})
+
+    summary.sort(key=lambda r: r["mean"], reverse=True)
+
+    width = 72
     print(f"\n{'='*width}")
-    print(f"  LEADERBOARD — moves generated in {BENCH_SECS}s  (best first)")
+    print(f"  LEADERBOARD — moves/s  mean ± std over {NUM_TRIALS} × {BENCH_SECS}s trials  (best first)")
     print(f"{'='*width}")
-    print(f"  {'Rank':<5} {'Actors':<8} {'Games/Actor':<13} {'Moves':<13} {'Moves/s'}")
+    print(f"  {'Rank':<5} {'Actors':<8} {'Games/Actor':<13} {'Mean (moves/s)':<17} {'Std':<10} {'CV%'}")
     print(f"  {'-'*(width-2)}")
-    for rank, r in enumerate(results, 1):
-        marker = " ◀ best" if rank == 1 else ""
+    for rank, r in enumerate(summary, 1):
+        cv = 100 * r["std"] / r["mean"] if r["mean"] else 0
+        marker = "  ◀ best" if rank == 1 else ""
         print(f"  {rank:<5} {r['actors']:<8} {r['games']:<13} "
-              f"{r['moves']:<13,} {r['moves_s']:.0f}{marker}")
+              f"{r['mean']:<17.0f} {r['std']:<10.0f} {cv:.1f}%{marker}")
     print(f"{'='*width}\n")
 
 if __name__ == "__main__":
