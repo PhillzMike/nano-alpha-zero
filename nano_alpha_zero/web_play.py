@@ -53,6 +53,57 @@ class Evaluator:
         return float(v.float().item())
 
 
+class GraphEvaluator(Evaluator):
+    """Same results as Evaluator, but the network runs as a CUDA graph per batch-size bucket.
+
+    For the small batches of interactive play and matches, most of an eager network call is
+    kernel-launch and sync overhead; replaying a captured graph is one launch. Batches are
+    padded up to the next bucket size.
+    """
+
+    BUCKETS = (1, 2, 4, 8, 16, 32, 64)
+
+    def __init__(self, net, capacity=1):
+        super().__init__(net, capacity)
+        self.graphs = {}
+        for size in self.BUCKETS:
+            if size > max(capacity, 1) * 2 and size > 1:
+                break
+            self.graphs[size] = self._capture(size)
+
+    def _capture(self, size):
+        feats = torch.zeros(size, NUM_INPUT_PLANES, 8, 8, dtype=torch.float16, device="cuda")
+        idx = torch.zeros(size, MAX_LEGAL_MOVES, dtype=torch.long, device="cuda")
+
+        def run():
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                p, v = self.net(feats, output_policy_in_prob=True)
+                return torch.gather(p, 1, idx).half(), v.float().view(-1)
+
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(3):  # warm up (cuDNN algorithm selection) before capture
+                run()
+        torch.cuda.current_stream().wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            pol, val = run()
+        return graph, feats, idx, pol, val
+
+    def __call__(self, n):
+        size = next((b for b in self.graphs if b >= n), None)
+        if size is None:
+            return super().__call__(n)
+        graph, feats, idx, pol, val = self.graphs[size]
+        feats[:n].copy_(torch.from_numpy(self.features_view[:n]), non_blocking=True)
+        idx[:n].copy_(torch.from_numpy(self.legal_index_view[:n]), non_blocking=True)
+        graph.replay()
+        self.policy[:n] = pol[:n].cpu().numpy()
+        self.value[:n] = val[:n].cpu().numpy()
+        return self.policy, self.value
+
+
 class Game:
     def __init__(self, evaluator, sims):
         self.evaluator = evaluator
