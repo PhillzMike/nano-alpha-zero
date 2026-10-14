@@ -95,6 +95,7 @@ fn rust_mcts_core_py(_py: Python, m: &PyModule) -> PyResult<()> {
 
     m.add("POLICY_SIZE", POLICY_SIZE)?;
     m.add("MAX_LEGAL_MOVES", crate::mcts::MAX_LEGAL_MOVES)?;
+    m.add("BITBOARD_WORDS", crate::chess_board::BITBOARD_WORDS)?;
 
     #[cfg(debug_assertions)]
     m.add("IS_DEBUG_BUILD", true)?;

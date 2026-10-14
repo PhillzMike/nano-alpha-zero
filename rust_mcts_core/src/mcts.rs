@@ -1,4 +1,4 @@
-use crate::chess_board::{BOARD_SIZE, GameStatus, NUM_INPUT_PLANES, Player, PyChessBoard};
+use crate::chess_board::{BITBOARD_WORDS, BOARD_SIZE, GameStatus, NUM_INPUT_PLANES, Player, PyChessBoard};
 use crate::move_encoding::{POLICY_SIZE, move_to_index};
 use chess::ChessMove;
 use numpy::{PyReadonlyArrayDyn, ToPyArray};
@@ -317,8 +317,9 @@ impl MCTS {
         }
 
         if !nn_batch.is_empty() {
-            // Extract the features_view NumPy array from the SharedMemoryChannel
-            let shm_features_view: PyObject = nn_evaluator.getattr(py, "features_view")?;
+            // Inputs go either as full feature planes (features_view) or, when the evaluator
+            // offers bitboard_view, as 14 words per position that the GPU expands into planes.
+            let bitboard_view: Option<PyObject> = nn_evaluator.getattr(py, "bitboard_view").ok();
             // Compact mode: the evaluator returns probabilities only at the policy indices
             // we write here, in legal-move order, instead of the full POLICY_SIZE vector.
             let legal_index_view: Option<PyObject> = nn_evaluator.getattr(py, "legal_index_view").ok();
@@ -326,24 +327,36 @@ impl MCTS {
             // Fill the SHM buffers directly in parallel
             {
                 use numpy::PyReadwriteArrayDyn;
-                let mut shm_array: PyReadwriteArrayDyn<half::f16> = shm_features_view.extract(py)?;
-                let shm_slice = shm_array.as_slice_mut()?;
+                if let Some(view) = &bitboard_view {
+                    let mut bb_array: PyReadwriteArrayDyn<i64> = view.extract(py)?;
+                    let bb_slice = bb_array.as_slice_mut()?;
+                    bb_slice.par_chunks_mut(BITBOARD_WORDS)
+                        .zip(&nn_batch)
+                        .for_each(|(target, (tree_idx, leaf_idx, _))| {
+                            let node = &trees[*tree_idx][*leaf_idx];
+                            target.copy_from_slice(&node.state.as_ref().unwrap().to_bitboards());
+                        });
+                } else {
+                    let shm_features_view: PyObject = nn_evaluator.getattr(py, "features_view")?;
+                    let mut shm_array: PyReadwriteArrayDyn<half::f16> = shm_features_view.extract(py)?;
+                    let shm_slice = shm_array.as_slice_mut()?;
 
-                // Use rayon to parallelize the feature extraction across the batch
-                shm_slice.par_chunks_mut(NUM_INPUT_PLANES * BOARD_SIZE)
-                    .zip(&nn_batch)
-                    .for_each(|(target, (tree_idx, leaf_idx, _))| {
-                        let node = &trees[*tree_idx][*leaf_idx];
-                        let planes = node.state.as_ref().unwrap().to_feature_planes_f16();
+                    // Use rayon to parallelize the feature extraction across the batch
+                    shm_slice.par_chunks_mut(NUM_INPUT_PLANES * BOARD_SIZE)
+                        .zip(&nn_batch)
+                        .for_each(|(target, (tree_idx, leaf_idx, _))| {
+                            let node = &trees[*tree_idx][*leaf_idx];
+                            let planes = node.state.as_ref().unwrap().to_feature_planes_f16();
 
-                        // Flatten planes into the target slice
-                        for p in 0..NUM_INPUT_PLANES {
-                            for r in 0..8 {
-                                let r_offset = p * BOARD_SIZE + r * 8;
-                                target[r_offset..r_offset + 8].copy_from_slice(&planes[p][r]);
+                            // Flatten planes into the target slice
+                            for p in 0..NUM_INPUT_PLANES {
+                                for r in 0..8 {
+                                    let r_offset = p * BOARD_SIZE + r * 8;
+                                    target[r_offset..r_offset + 8].copy_from_slice(&planes[p][r]);
+                                }
                             }
-                        }
-                    });
+                        });
+                }
 
                 if let Some(view) = &legal_index_view {
                     let mut idx_array: PyReadwriteArrayDyn<i16> = view.extract(py)?;

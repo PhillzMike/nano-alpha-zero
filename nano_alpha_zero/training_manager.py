@@ -21,7 +21,7 @@ import cProfile
 import pstats
 import io
 
-from .neural_network import AlphaZeroNet, NUM_INPUT_PLANES
+from .neural_network import AlphaZeroNet, NUM_INPUT_PLANES, BITBOARD_WORDS, expand_bitboards
 from .checkpoint_manager import save_checkpoint, load_checkpoint, find_latest_step
 from rust_mcts_core_py import MCTS, ChessBoard, GameStatus, Player, POLICY_SIZE, MAX_LEGAL_MOVES, get_move_uci_from_index, IS_DEBUG_BUILD
 
@@ -148,7 +148,9 @@ class SharedMemoryChannel:
         
         # Data regions
         total_games = num_actors * games_per_actor
-        feat_bytes = total_games * NUM_INPUT_PLANES * 8 * 8 * 2 # float16
+        # Positions travel as 14 int64 words (bitboards + packed flags); the server expands them
+        # into the 20 input planes on the GPU.
+        feat_bytes = total_games * BITBOARD_WORDS * 8
         # Policies are compact: probabilities at each position's legal-move indices only
         pol_bytes = total_games * MAX_LEGAL_MOVES * 2 # float16
         val_bytes = total_games * 4 # float32
@@ -164,7 +166,7 @@ class SharedMemoryChannel:
         status_base = 0
         bs_base = num_actors * 4
         feat_base = (num_actors * 8)
-        pol_base = feat_base + (total_games * NUM_INPUT_PLANES * 8 * 8 * 2)
+        pol_base = feat_base + (total_games * BITBOARD_WORDS * 8)
         val_base = pol_base + (total_games * MAX_LEGAL_MOVES * 2)
         idx_base = val_base + (total_games * 4)
         
@@ -172,7 +174,7 @@ class SharedMemoryChannel:
         return {
             'status': status_base + (actor_id * 4),
             'batch_size': bs_base + (actor_id * 4),
-            'features': feat_base + (actor_id * gpa * NUM_INPUT_PLANES * 8 * 8 * 2),
+            'features': feat_base + (actor_id * gpa * BITBOARD_WORDS * 8),
             'policy': pol_base + (actor_id * gpa * MAX_LEGAL_MOVES * 2),
             'value': val_base + (actor_id * gpa * 4),
             'legal_index': idx_base + (actor_id * gpa * MAX_LEGAL_MOVES * 2),
@@ -197,9 +199,10 @@ class SharedMemoryChannel:
         # Actor's private views into the global block
         self.status_view = np.ndarray((1,), dtype=np.int32, buffer=self.shm.buf, offset=offsets['status'])
         self.batch_size_view = np.ndarray((1,), dtype=np.int32, buffer=self.shm.buf, offset=offsets['batch_size'])
-        self.features_view = np.ndarray(
-            (games_per_actor, NUM_INPUT_PLANES, 8, 8),
-            dtype=np.float16, buffer=self.shm.buf, offset=offsets['features']
+        # The Rust search writes compact positions here (see PyChessBoard.to_bitboards)
+        self.bitboard_view = np.ndarray(
+            (games_per_actor, BITBOARD_WORDS),
+            dtype=np.int64, buffer=self.shm.buf, offset=offsets['features']
         )
         self.policy_view = np.ndarray(
             (games_per_actor, MAX_LEGAL_MOVES),
@@ -269,7 +272,7 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
     offsets = SharedMemoryChannel.compute_offsets(0, num_actors, games_per_actor)
     
     status_global = np.ndarray((num_actors,), dtype=np.int32, buffer=shm.buf, offset=offsets['global_status'])
-    features_global = np.ndarray((total_games, NUM_INPUT_PLANES, 8, 8), dtype=np.float16, buffer=shm.buf, offset=offsets['global_features'])
+    bitboards_global = np.ndarray((total_games, BITBOARD_WORDS), dtype=np.int64, buffer=shm.buf, offset=offsets['global_features'])
     policy_global = np.ndarray((total_games, MAX_LEGAL_MOVES), dtype=np.float16, buffer=shm.buf, offset=offsets['global_policy'])
     value_global = np.ndarray((total_games,), dtype=np.float32, buffer=shm.buf, offset=offsets['global_value'])
     legal_index_global = np.ndarray((total_games, MAX_LEGAL_MOVES), dtype=np.int16, buffer=shm.buf, offset=offsets['global_legal_index'])
@@ -279,7 +282,7 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
     # and returning the previous round's outputs overlap with GPU compute.
     depth = max(1, config.get("inference_pipeline_depth", 2))
     slots = [{
-        "feats": torch.empty(total_games, NUM_INPUT_PLANES, 8, 8, dtype=torch.float16, pin_memory=True),
+        "bb": torch.empty(total_games, BITBOARD_WORDS, dtype=torch.int64, pin_memory=True),
         "idx": torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.int16, pin_memory=True),
         "pol": torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.float16, pin_memory=True),
         "val": torch.empty(total_games, 1, dtype=torch.float32, pin_memory=True),
@@ -290,6 +293,7 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
     IN_PROGRESS = 3      # status: request taken by the server, response pending
 
     # GPU buffers (rounds are serialised on s_comp, so one set is enough)
+    gpu_bb = torch.empty(total_games, BITBOARD_WORDS, dtype=torch.int64, device=device)
     gpu_feats = torch.empty(total_games, NUM_INPUT_PLANES, 8, 8, dtype=torch.bfloat16, device=device)
     gpu_idx = torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.int16, device=device)
     s_comp = torch.cuda.Stream()
@@ -304,10 +308,11 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
         rows = len(actor_ids) * games_per_actor
         for k, aid in enumerate(actor_ids):
             src, dst = aid * games_per_actor, k * games_per_actor
-            slot["feats"][dst:dst+games_per_actor].copy_(torch.from_numpy(features_global[src:src+games_per_actor]))
+            slot["bb"][dst:dst+games_per_actor].copy_(torch.from_numpy(bitboards_global[src:src+games_per_actor]))
             slot["idx"][dst:dst+games_per_actor].copy_(torch.from_numpy(legal_index_global[src:src+games_per_actor]))
         with torch.cuda.stream(s_comp):
-            gpu_feats[:rows].copy_(slot["feats"][:rows], non_blocking=True)
+            gpu_bb[:rows].copy_(slot["bb"][:rows], non_blocking=True)
+            gpu_feats[:rows].copy_(expand_bitboards(gpu_bb[:rows]))
             gpu_idx[:rows].copy_(slot["idx"][:rows], non_blocking=True)
             with torch.inference_mode(), torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=use_amp):
                 p, v = net(gpu_feats[:rows], output_policy_in_prob=True)

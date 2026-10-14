@@ -9,6 +9,7 @@ use std::str::FromStr;
 // --- Add constants for NN input shape ---
 pub const BOARD_SIZE: usize = 64; // 8x8
 pub const NUM_INPUT_PLANES: usize = 20;
+pub const BITBOARD_WORDS: usize = 14;
 
 const MAX_MOVES: u16 = 500;
 
@@ -100,6 +101,11 @@ impl PyChessBoard {
                 index, self.board
             ))),
         }
+    }
+
+    #[pyo3(name = "to_bitboards")]
+    pub fn to_bitboards_py(&self) -> Vec<i64> {
+        self.to_bitboards().to_vec()
     }
 
     pub fn mirror(&self) -> PyResult<Self> {
@@ -408,6 +414,42 @@ impl PyChessBoard {
 }
 
 impl PyChessBoard {
+    /// Compact encoding of the same information as `to_feature_planes_f16`, for the GPU to
+    /// expand (see `expand_bitboards` in training_manager.py). Words 0-11: piece bitboards
+    /// (side to move's P N B R Q K, then the opponent's), bit index = square = rank*8+file,
+    /// exactly as the planes lay them out. Word 12: en-passant square bitboard. Word 13:
+    /// bits 0-3 castling rights (own K, own Q, opponent K, opponent Q), bit 4 white to move,
+    /// bits 16-31 move count, bits 32-47 halfmove clock.
+    pub fn to_bitboards(&self) -> [i64; BITBOARD_WORDS] {
+        let mut words = [0i64; BITBOARD_WORDS];
+        let (current_player_color, opponent_color) = match self.turn() {
+            Player::White => (Color::White, Color::Black),
+            Player::Black => (Color::Black, Color::White),
+        };
+        let mut w = 0;
+        for color in [current_player_color, opponent_color] {
+            for piece in [Piece::Pawn, Piece::Knight, Piece::Bishop, Piece::Rook, Piece::Queen, Piece::King] {
+                words[w] = (self.board.color_combined(color) & self.board.pieces(piece)).0 as i64;
+                w += 1;
+            }
+        }
+        if let Some(ep_square) = self.board.en_passant() {
+            words[12] = (1u64 << ep_square.to_index()) as i64;
+        }
+        let own = self.board.castle_rights(current_player_color);
+        let opp = self.board.castle_rights(opponent_color);
+        let mut misc: u64 = 0;
+        misc |= own.has_kingside() as u64;
+        misc |= (own.has_queenside() as u64) << 1;
+        misc |= (opp.has_kingside() as u64) << 2;
+        misc |= (opp.has_queenside() as u64) << 3;
+        misc |= ((current_player_color == Color::White) as u64) << 4;
+        misc |= (self.move_count as u64) << 16;
+        misc |= (self.halfmove_clock as u64) << 32;
+        words[13] = misc as i64;
+        words
+    }
+
     pub fn to_feature_planes_f16(&self) -> [[[half::f16; 8]; 8]; NUM_INPUT_PLANES] {
         let mut planes = [[[half::f16::ZERO; 8]; 8]; NUM_INPUT_PLANES];
         let (current_player_color, opponent_color) = match self.turn() {

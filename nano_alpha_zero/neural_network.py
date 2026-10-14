@@ -9,6 +9,33 @@ BOARD_SIZE = 8 * 8
 NUM_INPUT_PLANES = 20
 POLICY_SIZE = 4672
 
+BITBOARD_WORDS = 14
+MAX_MOVES = 500  # must match chess_board.rs (move-count plane is move_count / MAX_MOVES)
+
+
+def expand_bitboards(bb):
+    """Expand compact positions (N, 14) int64 into the (N, 20, 8, 8) float16 input planes.
+
+    Inverse of PyChessBoard.to_bitboards, producing exactly what to_feature_planes_f16 does,
+    so the actors can send ~112 bytes per position instead of 2.5 KB.
+    """
+    n = bb.shape[0]
+    shifts = torch.arange(64, device=bb.device)
+    bits = ((bb[:, :13, None] >> shifts) & 1).to(torch.float16)        # (N, 13, 64), square = rank*8+file
+    misc = bb[:, 13]
+    flag = lambda i: ((misc >> i) & 1).to(torch.float16)[:, None].expand(n, 64)
+    scalar = lambda shift, denom: (((misc >> shift) & 0xFFFF).to(torch.float32) / denom).to(torch.float16)[:, None].expand(n, 64)
+    planes = torch.cat([
+        bits[:, :12],                                     # 0-11 pieces
+        torch.stack([flag(0), flag(1), flag(2), flag(3)], 1),  # 12-15 castling
+        bits[:, 12:13],                                   # 16 en passant
+        flag(4)[:, None],                                 # 17 white to move
+        scalar(16, MAX_MOVES)[:, None],                   # 18 move count
+        scalar(32, 100.0)[:, None],                       # 19 halfmove clock
+    ], dim=1)
+    return planes.view(n, NUM_INPUT_PLANES, 8, 8)
+
+
 class ResidualBlock(nn.Module):
     """
     A standard residual block used in ResNets.
