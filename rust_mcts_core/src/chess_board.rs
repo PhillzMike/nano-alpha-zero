@@ -91,6 +91,17 @@ impl PyChessBoard {
         }
     }
 
+    /// Play the move with this policy index (e.g. an action returned by the search).
+    pub fn make_move_index(&self, index: usize) -> PyResult<Self> {
+        match crate::move_encoding::index_to_move(index, &self.board) {
+            Some(mv) if self.board.legal(mv) => Ok(self.make_chess_move(mv)),
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "Policy index {} is not a legal move in {}",
+                index, self.board
+            ))),
+        }
+    }
+
     pub fn mirror(&self) -> PyResult<Self> {
         let mut builder = BoardBuilder::new();
 
@@ -509,13 +520,23 @@ impl PyChessBoard {
         let is_en_passant = is_pawn_move && Some(move_obj.get_dest()) == self.board.en_passant();
 
         let new_board = self.board.make_move_new(move_obj);
-        let mut new_history = self.position_history.clone();
-        new_history.push(new_board.get_hash());
 
         let new_halfmove_clock = if is_pawn_move || is_capture || is_en_passant {
             0
         } else {
             self.halfmove_clock + 1
+        };
+
+        // A pawn move or capture is irreversible: no earlier position can recur, so the
+        // repetition history restarts here. This keeps it within the 50-move window
+        // (it is cloned into every search node and scanned for threefold repetition).
+        let new_history = if new_halfmove_clock == 0 {
+            vec![new_board.get_hash()]
+        } else {
+            let mut h = Vec::with_capacity(self.position_history.len() + 1);
+            h.extend_from_slice(&self.position_history);
+            h.push(new_board.get_hash());
+            h
         };
 
         Self {

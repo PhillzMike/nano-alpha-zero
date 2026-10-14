@@ -226,13 +226,16 @@ class SharedMemoryChannel:
         self.status_view[0] = 1 # RequestReady
         
         t1 = time.perf_counter()
+        # Spin briefly (a response can be ready within microseconds), then back off to
+        # short sleeps: inference rounds take milliseconds, and a spinning actor holds a
+        # core that the other actors' tree search could use.
         spin = 0
         while self.status_view[0] != 2: # Wait for ResponseReady
             spin += 1
-            if spin > 10000:
-                if self.stop_event and self.stop_event.is_set(): raise RuntimeError("Inf server died")
-                time.sleep(0)
-                spin = 0
+            if spin > 200:
+                time.sleep(0.0001)
+                if spin % 1000 == 0 and self.stop_event and self.stop_event.is_set():
+                    raise RuntimeError("Inf server died")
         
         self.status_view[0] = 0 # Idle
         self._wait_s += time.perf_counter() - t1
@@ -624,7 +627,7 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
         batch_to_search = boards
         t0_search = time.perf_counter()
         try:
-            policies, search_actions = mcts.search_with_actions(batch_to_search, config["mcts_simulations"], nn_evaluator)
+            target_idx, target_val, target_offsets, search_actions = mcts.search_sparse(batch_to_search, config["mcts_simulations"], nn_evaluator)
             mcts_search_calls += 1
             if mcts_search_calls % 10 == 0:
                 # Where this actor's time went since the last report (for throughput logging)
@@ -644,45 +647,45 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
         t1_search = time.perf_counter()
         t_search_total += (t1_search - t0_search)
 
+        num_random_moves = config.get("opening_random_moves", 0)
         for i in range(num_parallel_games):
             current_board = boards[i]
-            policy = policies[i]
 
-            # Store SPARSE policy + lightweight metadata instead of full board + dense policy.
-            # Dense policy = 4672 × 4 bytes = 18.7KB per entry.
-            # Sparse: ~20 nonzero entries × 6 bytes = ~120 bytes per entry. (~150× smaller)
-            nz_idx = policy.nonzero()[0].astype(np.int16)
-            nz_val = policy[nz_idx].copy()  # .copy() to detach from parent array
+            # Store the SPARSE policy target + lightweight metadata (slices of the flat
+            # arrays returned by the search; pickling a slice sends only its elements).
+            start, end = target_offsets[i], target_offsets[i + 1]
+            nz_idx = target_idx[start:end]
+            nz_val = target_val[start:end]
             game_histories[i].append((current_board.fen, current_board.move_count, current_board.halfmove_clock, nz_idx, nz_val))
 
-            # Opening Randomization (First N moves)
-            num_random_moves = config.get("opening_random_moves", 0)
+            move_uci = None
             if num_random_moves > 0 and current_board.move_count < num_random_moves:
-                legal_moves = current_board.get_legal_moves()
-                move_uci = np.random.choice(legal_moves)
+                # Opening Randomization (First N moves)
+                move_uci = np.random.choice(current_board.get_legal_moves())
+                new_board = current_board.make_move(move_uci)
             elif use_gumbel:
                 # Gumbel noise at the root already provides exploration: play the
                 # sequential-halving winner rather than sampling from the target.
-                move_uci = get_move_uci_from_index(current_board, int(search_actions[i]))
+                new_board = current_board.make_move_index(int(search_actions[i]))
             else:
+                policy = np.zeros(POLICY_SIZE, dtype=np.float32)
+                policy[nz_idx] = nz_val
                 move_uci = select_move(policy, current_board, config)
+                new_board = current_board.make_move(move_uci)
 
-            assert move_uci is not None, f"No legal move found for board: {current_board.fen}"
-            
             # Track first moves
-            if current_board.move_count == 0:
-                first_moves[i]['white'] = move_uci
-            elif current_board.move_count == 1:
-                first_moves[i]['black'] = move_uci
+            if current_board.move_count <= 1:
+                if move_uci is None:
+                    move_uci = get_move_uci_from_index(current_board, int(search_actions[i]))
+                first_moves[i]['white' if current_board.move_count == 0 else 'black'] = move_uci
 
-            new_board = current_board.make_move(move_uci)
             boards[i] = new_board
-            
-            if new_board.get_game_status() != GameStatus.Ongoing:
+            status = new_board.get_game_status()
+
+            if status != GameStatus.Ongoing:
                 total_games_played_by_actor += 1
                 
                 terminal_value = 0.0
-                status = new_board.get_game_status()
                 # print(f"[Actor {process_id}] Game {total_games_played_by_actor} finished. Status: {status}")
 
                 log_queue.put({

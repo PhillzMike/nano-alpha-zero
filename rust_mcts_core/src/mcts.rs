@@ -7,7 +7,8 @@ use pyo3::types::{PyList, PyTuple};
 use rand::thread_rng;
 use rand_distr::{Dirichlet, Distribution};
 use rayon::prelude::*;
-use std::ops::Deref;
+use std::ops::{Deref, Range};
+use std::sync::Mutex;
 
 // Floor applied to priors before taking logs (f16 policies can underflow to 0).
 const MIN_PRIOR: f32 = 1e-8;
@@ -28,7 +29,8 @@ pub struct Node {
     value: f32,
     visits: u32,
     action: Option<ChessMove>,
-    children: Option<Vec<usize>>,
+    // Children are pushed contiguously on expansion, so a range of tree indices.
+    children: Option<Range<usize>>,
     parent: Option<usize>,
 }
 
@@ -44,6 +46,8 @@ pub struct MCTS {
     pub max_num_considered_actions: usize,
     // Multiplier on the root Gumbel noise; 0.0 gives deterministic play.
     pub gumbel_scale: f32,
+    // Node arenas reused across searches (one per board) to avoid reallocating them.
+    tree_pool: Mutex<Vec<Vec<Node>>>,
 }
 
 #[pymethods]
@@ -69,6 +73,7 @@ impl MCTS {
             c_scale,
             max_num_considered_actions: max_num_considered_actions.max(1),
             gumbel_scale,
+            tree_pool: Mutex::new(Vec::new()),
         }
     }
 
@@ -81,7 +86,49 @@ impl MCTS {
         nn_evaluator: PyObject,
     ) -> PyResult<PyObject> {
         let trees = self.run(py, boards, num_sims, &nn_evaluator)?;
-        self.policies_to_numpy(py, &trees)
+        let policies = self.policies_to_numpy(py, &trees);
+        self.release_trees(trees);
+        policies
+    }
+
+    /// Like `search_with_actions`, but returns the targets sparsely as flat arrays:
+    /// (indices int16, probabilities f32, offsets int64 of length batch+1, actions).
+    /// Board i's nonzero entries are indices[offsets[i]:offsets[i+1]].
+    pub fn search_sparse(
+        &self,
+        py: Python,
+        boards: &PyList,
+        num_sims: u32,
+        nn_evaluator: PyObject,
+    ) -> PyResult<(PyObject, PyObject, PyObject, Vec<usize>)> {
+        let trees = self.run(py, boards, num_sims, &nn_evaluator)?;
+        let per_tree: Vec<(Vec<(usize, f32)>, usize)> = trees
+            .par_iter()
+            .map(|tree| (self.root_policy(tree), self.select_action(tree)))
+            .collect();
+        self.release_trees(trees);
+
+        let mut indices: Vec<i16> = Vec::new();
+        let mut probs: Vec<f32> = Vec::new();
+        let mut offsets: Vec<i64> = Vec::with_capacity(per_tree.len() + 1);
+        let mut actions = Vec::with_capacity(per_tree.len());
+        offsets.push(0);
+        for (entries, action) in per_tree {
+            for (idx, p) in entries {
+                if p != 0.0 {
+                    indices.push(idx as i16);
+                    probs.push(p);
+                }
+            }
+            offsets.push(indices.len() as i64);
+            actions.push(action);
+        }
+        Ok((
+            indices.to_pyarray(py).to_object(py),
+            probs.to_pyarray(py).to_object(py),
+            offsets.to_pyarray(py).to_object(py),
+            actions,
+        ))
     }
 
     /// Returns (policy targets, chosen policy indices). With Gumbel this is the
@@ -95,7 +142,9 @@ impl MCTS {
     ) -> PyResult<(PyObject, Vec<usize>)> {
         let trees = self.run(py, boards, num_sims, &nn_evaluator)?;
         let actions: Vec<usize> = trees.par_iter().map(|tree| self.select_action(tree)).collect();
-        Ok((self.policies_to_numpy(py, &trees)?, actions))
+        let policies = self.policies_to_numpy(py, &trees);
+        self.release_trees(trees);
+        Ok((policies?, actions))
     }
 }
 
@@ -108,6 +157,7 @@ impl MCTS {
         nn_evaluator: &PyObject,
     ) -> PyResult<Vec<Vec<Node>>> {
         let batch_size = boards.len();
+        let mut pool = std::mem::take(&mut *self.tree_pool.lock().unwrap());
         let mut trees: Vec<Vec<Node>> = (0..batch_size)
             .map(|i| {
                 let board: PyRef<PyChessBoard> = boards.get_item(i)?.extract()?;
@@ -123,7 +173,10 @@ impl MCTS {
                     children: None,
                     parent: None,
                 };
-                let mut tree_for_board = Vec::with_capacity(num_sims as usize * 50 + 1);
+                let mut tree_for_board = pool
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(num_sims as usize * 50 + 1));
+                tree_for_board.clear();
                 tree_for_board.push(root);
                 Ok(tree_for_board)
             })
@@ -140,43 +193,45 @@ impl MCTS {
         Ok(trees)
     }
 
+    fn release_trees(&self, trees: Vec<Vec<Node>>) {
+        self.tree_pool.lock().unwrap().extend(trees);
+    }
+
+    /// (policy index, probability) of each root move in the training target.
+    fn root_policy(&self, tree: &[Node]) -> Vec<(usize, f32)> {
+        let root_node = &tree[0];
+        let children = match &root_node.children {
+            Some(c) if !c.is_empty() => c.clone(),
+            _ => return Vec::new(),
+        };
+        let index_of = |c: usize| move_to_index(&tree[c].action.unwrap(), root_node.player);
+        if self.use_gumbel {
+            // Improved policy target: softmax(logits + sigma(completed_q)). No Gumbel noise.
+            let completed_q = self.completed_qvalues(tree, 0);
+            let scores: Vec<f32> = children
+                .clone()
+                .zip(&completed_q)
+                .map(|(c, &q)| tree[c].prior.max(MIN_PRIOR).ln() + q)
+                .collect();
+            children.map(index_of).zip(softmax(&scores)).collect()
+        } else {
+            let total_visits: u32 = children.clone().map(|c| tree[c].visits).sum();
+            if total_visits == 0 {
+                return Vec::new();
+            }
+            children
+                .map(|c| (index_of(c), tree[c].visits as f32 / total_visits as f32))
+                .collect()
+        }
+    }
+
     fn policies_to_numpy(&self, py: Python, trees: &[Vec<Node>]) -> PyResult<PyObject> {
         let final_policies: Vec<Vec<f32>> = trees
             .par_iter()
             .map(|tree| {
                 let mut policy = vec![0.0f32; POLICY_SIZE];
-                let root_node = &tree[0];
-                if let Some(children_indices) = &root_node.children {
-                    if children_indices.is_empty() {
-                        return policy;
-                    }
-                    if self.use_gumbel {
-                        // Improved policy target: softmax(logits + sigma(completed_q)). No Gumbel noise.
-                        let completed_q = self.completed_qvalues(tree, 0);
-                        let scores: Vec<f32> = children_indices
-                            .iter()
-                            .zip(&completed_q)
-                            .map(|(&c, &q)| tree[c].prior.max(MIN_PRIOR).ln() + q)
-                            .collect();
-                        let probs = softmax(&scores);
-                        for (&child_idx, p) in children_indices.iter().zip(probs) {
-                            let move_idx =
-                                move_to_index(&tree[child_idx].action.unwrap(), root_node.player);
-                            policy[move_idx] = p;
-                        }
-                    } else {
-                        let total_visits: u32 =
-                            children_indices.iter().map(|&idx| tree[idx].visits).sum();
-
-                        if total_visits > 0 {
-                            for &child_idx in children_indices {
-                                let child_node = &tree[child_idx];
-                                let move_idx =
-                                    move_to_index(&child_node.action.unwrap(), root_node.player);
-                                policy[move_idx] = child_node.visits as f32 / total_visits as f32;
-                            }
-                        }
-                    }
+                for (move_idx, p) in self.root_policy(tree) {
+                    policy[move_idx] = p;
                 }
                 policy
             })
@@ -194,13 +249,13 @@ impl MCTS {
     fn select_action(&self, tree: &[Node]) -> usize {
         let root = &tree[0];
         let children = match &root.children {
-            Some(c) if !c.is_empty() => c,
+            Some(c) if !c.is_empty() => c.clone(),
             _ => return 0,
         };
         let best = if self.use_gumbel {
             // Same score as root selection, restricted to the most visited actions
             // (the survivors of sequential halving).
-            let max_visits = children.iter().map(|&c| tree[c].visits).max().unwrap();
+            let max_visits = children.clone().map(|c| tree[c].visits).max().unwrap();
             let completed_q = self.completed_qvalues(tree, 0);
             argmax_by(children, |i, c| {
                 if tree[c].visits == max_visits {
@@ -406,7 +461,7 @@ impl MCTS {
             }
         }
 
-        let mut children_indices = Vec::with_capacity(legal_moves.len());
+        let first_child = tree.len();
         let parent_player = tree[leaf_idx].player;
 
         let gumbel_noises: Vec<f32> = if self.use_gumbel && leaf_idx == 0 && self.gumbel_scale > 0.0 {
@@ -435,11 +490,9 @@ impl MCTS {
                 children: None,
                 parent: Some(leaf_idx),
             };
-            let new_node_idx = tree.len();
             tree.push(child_node);
-            children_indices.push(new_node_idx);
         }
-        tree[leaf_idx].children = Some(children_indices);
+        tree[leaf_idx].children = Some(first_child..tree.len());
 
         Ok(())
     }
@@ -470,19 +523,19 @@ impl MCTS {
 
     fn get_best_child(&self, tree: &[Node], parent_idx: usize) -> usize {
         let parent_node = &tree[parent_idx];
-        let children = parent_node.children.as_ref().unwrap();
+        let children = parent_node.children.clone().unwrap();
 
         if self.use_gumbel {
             // Interior: deterministic, argmax(pi_improved(a) - N(a) / (1 + sum N)).
             // Sends visits towards the improved policy instead of following the prior.
             let completed_q = self.completed_qvalues(tree, parent_idx);
             let scores: Vec<f32> = children
-                .iter()
+                .clone()
                 .zip(&completed_q)
-                .map(|(&c, &q)| tree[c].prior.max(MIN_PRIOR).ln() + q)
+                .map(|(c, &q)| tree[c].prior.max(MIN_PRIOR).ln() + q)
                 .collect();
             let improved = softmax(&scores);
-            let sum_visits: u32 = children.iter().map(|&c| tree[c].visits).sum();
+            let sum_visits: u32 = children.clone().map(|c| tree[c].visits).sum();
             argmax_by(children, |i, c| {
                 improved[i] - tree[c].visits as f32 / (1.0 + sum_visits as f32)
             })
@@ -496,7 +549,7 @@ impl MCTS {
     /// argmax(g + logits + sigma(completed_q)). The first simulations visit the
     /// top-m actions by g + logits (Gumbel-top-k without replacement).
     fn gumbel_root_child(&self, tree: &[Node], sim_idx: usize, considered_table: &[Vec<u32>]) -> usize {
-        let children = tree[0].children.as_ref().unwrap();
+        let children = tree[0].children.clone().unwrap();
         let num_considered = self.max_num_considered_actions.min(children.len());
         let schedule = &considered_table[num_considered];
         let considered_visit = schedule[sim_idx.min(schedule.len() - 1)];
@@ -505,7 +558,7 @@ impl MCTS {
         let score = |i: usize, c: usize| {
             tree[c].gumbel_noise + tree[c].prior.max(MIN_PRIOR).ln() + completed_q[i]
         };
-        if children.iter().any(|&c| tree[c].visits == considered_visit) {
+        if children.clone().any(|c| tree[c].visits == considered_visit) {
             argmax_by(children, |i, c| {
                 if tree[c].visits == considered_visit { score(i, c) } else { f32::NEG_INFINITY }
             })
@@ -520,13 +573,13 @@ impl MCTS {
     /// (c_visit + max_b N(b)) * c_scale.
     fn completed_qvalues(&self, tree: &[Node], node_idx: usize) -> Vec<f32> {
         let node = &tree[node_idx];
-        let children = node.children.as_ref().unwrap();
+        let children = node.children.clone().unwrap();
 
         let mut sum_visits = 0u32;
         let mut max_visits = 0u32;
         let mut sum_prior = 0.0f32;
         let mut weighted_q = 0.0f32;
-        for &c in children {
+        for c in children.clone() {
             let child = &tree[c];
             if child.visits > 0 {
                 let q = -child.value / child.visits as f32;
@@ -544,8 +597,7 @@ impl MCTS {
         };
 
         let completed: Vec<f32> = children
-            .iter()
-            .map(|&c| {
+            .map(|c| {
                 let child = &tree[c];
                 if child.visits > 0 { -child.value / child.visits as f32 } else { mixed_value }
             })
@@ -571,10 +623,10 @@ impl MCTS {
 
 /// Index (into the tree) of the child with the highest score. `score` receives
 /// the child's position in `children` and its tree index.
-fn argmax_by(children: &[usize], score: impl Fn(usize, usize) -> f32) -> usize {
-    let mut best = children[0];
+fn argmax_by(children: Range<usize>, score: impl Fn(usize, usize) -> f32) -> usize {
+    let mut best = children.start;
     let mut best_score = f32::NEG_INFINITY;
-    for (i, &c) in children.iter().enumerate() {
+    for (i, c) in children.enumerate() {
         let s = score(i, c);
         if s > best_score {
             best_score = s;
