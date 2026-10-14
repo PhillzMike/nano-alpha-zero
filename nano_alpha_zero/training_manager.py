@@ -248,6 +248,9 @@ class SharedMemoryChannel:
 def inference_process(shm_names, request_ready_events, response_ready_events, model_update_queue, stop_event, config):
     """Pipelined inference server with Selective Batching and CUDA Streams."""
     print("[Inference] Starting (Pipelined Selective Mode).")
+    # The server's CPU work is a few memcpys per round; extra intra-op threads only
+    # spin between them and take cores from the actors' tree search.
+    torch.set_num_threads(config.get("inference_cpu_threads", 2))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     net = AlphaZeroNet(num_residual_blocks=config["num_residual_blocks"], num_filters=config["num_filters"]).to(device)
     if device.type == 'cuda':
@@ -1138,6 +1141,7 @@ if __name__ == "__main__":
     parser.add_argument("--c-scale", type=float, default=0.1, help="Gumbel c_scale parameter (mctx default 0.1)")
     parser.add_argument("--max-considered", type=int, dest="max_num_considered_actions", default=16, help="Gumbel root actions considered by sequential halving")
     parser.add_argument("--mcts-simulations", type=int, default=16, help="MCTS simulations per move")
+    parser.add_argument("--inference-cpu-threads", type=int, default=2, help="torch CPU threads in the inference server")
     parser.add_argument("--replay-buffer-size", type=int, default=200000, help="Replay buffer capacity (positions)")
 
     # Network Architecture
