@@ -745,6 +745,24 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
     log_queue.cancel_join_thread()
     print(f"[Actor {process_id}] Shutting down. Played {total_games_played_by_actor} games and called mcts.search {mcts_search_calls} times.")
 
+def learning_rate(step, config):
+    """Warmup-stable-decay: linear warmup, constant `lr`, then decay to `lr_min` between
+    `lr_decay_start` and `lr_decay_end` (absolute training steps, so a resumed run keeps
+    the same schedule). Without a decay window the rate stays constant after warmup."""
+    base = config.get("lr", 8e-4)
+    warmup = config.get("warmup_steps", 1000)
+    if step < warmup:
+        return base * (step + 1) / warmup
+    start, end = config.get("lr_decay_start"), config.get("lr_decay_end")
+    if start is None or end is None or step < start:
+        return base
+    lr_min = config.get("lr_min", base / 25)
+    t = min(1.0, (step - start) / max(1, end - start))
+    if config.get("lr_decay_shape", "cosine") == "linear":
+        return base + (lr_min - base) * t
+    return lr_min + (base - lr_min) * 0.5 * (1 + math.cos(math.pi * t))
+
+
 def trainer_process(data_queue, log_queue, model_update_queue, stop_event, config):
     print("[Trainer] Starting.")
     
@@ -892,12 +910,8 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
                     value_loss = F.mse_loss(pred_value, value_batch)
                     total_loss = policy_loss + value_loss
 
-                # Step 4.2: Learning Rate Warmup
-                warmup_steps = config.get("warmup_steps", 1000)
-                if step < warmup_steps:
-                    lr_scale = min(1.0, (step + 1) / warmup_steps)
-                    for pg in optimizer.param_groups:
-                        pg['lr'] = config.get("lr", 2e-4) * lr_scale
+                for pg in optimizer.param_groups:
+                    pg['lr'] = learning_rate(step, config)
 
                 total_loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=config.get("grad_clip", 1.0))
@@ -1171,6 +1185,10 @@ if __name__ == "__main__":
     parser.add_argument("--draw-penalty", type=float, default=0.0, help="Penalty for draws (0.0 to 1.0)")
     parser.add_argument("--draw-keep-prob", type=float, default=1.0, help="Probability to push a drawn game to the replay buffer")
     parser.add_argument("--warmup-steps", type=int, default=1000, help="Learning rate warmup steps")
+    parser.add_argument("--lr-decay-start", type=int, default=None, help="Training step where the learning-rate decay starts (default: no decay)")
+    parser.add_argument("--lr-decay-end", type=int, default=None, help="Training step where the decay reaches --lr-min")
+    parser.add_argument("--lr-min", type=float, default=None, help="Final learning rate (default: lr / 25)")
+    parser.add_argument("--lr-decay-shape", choices=["cosine", "linear"], default="cosine")
     parser.add_argument("--grad-clip", type=float, default=1.0, help="Gradient clipping norm norm")
     parser.add_argument("--opening-random-moves", type=int, default=0, help="Number of random moves at start of game")
     
