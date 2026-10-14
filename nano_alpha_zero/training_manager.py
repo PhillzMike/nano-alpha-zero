@@ -13,6 +13,7 @@ import time
 import os
 import pickle
 import logging
+import threading
 from queue import Empty
 from multiprocessing import shared_memory
 
@@ -426,10 +427,41 @@ def logging_process(log_queue, stop_event, config):
     if wandb_run:
         wandb_id = wandb_run.id
 
+    THROUGHPUT_EVERY_S = 30.0
+    tp_t0 = time.time()
+    tp_moves = 0
+    tp_search_s = tp_loop_s = tp_wait_s = 0.0
+    tp_step0 = last_train_step = None
+    tp_ingest0 = last_ingested = None
+
     while True:
+        now = time.time()
+        if now - tp_t0 >= THROUGHPUT_EVERY_S:
+            dt = now - tp_t0
+            busy = tp_search_s + tp_loop_s
+            stats = {
+                "throughput/selfplay_moves_per_sec": tp_moves / dt,
+                "throughput/train_steps_per_sec": (last_train_step - tp_step0) / dt if tp_step0 is not None else 0.0,
+                "throughput/trainer_intake_per_sec": (last_ingested - tp_ingest0) / dt if tp_ingest0 is not None else 0.0,
+                # fractions of actor wall time
+                "throughput/actor_nn_wait_frac": tp_wait_s / busy if busy else 0.0,
+                "throughput/actor_search_cpu_frac": (tp_search_s - tp_wait_s) / busy if busy else 0.0,
+                "throughput/actor_python_loop_frac": tp_loop_s / busy if busy else 0.0,
+            }
+            print("[Throughput] " + "  ".join(f"{k.split('/')[1]}={v:.3f}" for k, v in stats.items()), flush=True)
+            if wandb_run and last_train_step is not None:
+                wandb_run.log(stats, step=last_train_step)
+            tp_t0, tp_moves, tp_search_s, tp_loop_s, tp_wait_s = now, 0, 0.0, 0.0, 0.0
+            tp_step0 = last_train_step
+            tp_ingest0 = last_ingested
         try:
             msg = log_queue.get(timeout=1.0)
-            if msg['type'] == 'game_result':
+            if msg['type'] == 'actor_progress':
+                tp_moves += msg['moves']
+                tp_search_s += msg['search_s']
+                tp_loop_s += msg['loop_s']
+                tp_wait_s += msg['nn_wait_s']
+            elif msg['type'] == 'game_result':
                 status = msg.get('status', 'Unknown')
                 if status == 'Checkmate' or msg.get('checkmate'):
                     total_checkmates += 1
@@ -457,6 +489,11 @@ def logging_process(log_queue, stop_event, config):
                 total_moves_played += msg.get('moves', 0)
             elif msg['type'] == 'train_stats':
                 step = msg.get('step')
+                last_train_step = step
+                last_ingested = msg['data'].get("buffer/ingested_total")
+                if tp_step0 is None:
+                    tp_step0 = step
+                    tp_ingest0 = last_ingested
                 log_dict = msg.get('data', {})
                 
                 log_dict["game/checkmates"] = total_checkmates
@@ -565,6 +602,14 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
         try:
             policies, search_actions = mcts.search_with_actions(batch_to_search, config["mcts_simulations"], nn_evaluator)
             mcts_search_calls += 1
+            if mcts_search_calls % 10 == 0:
+                # Where this actor's time went since the last report (for throughput logging)
+                log_queue.put({
+                    'type': 'actor_progress',
+                    'moves': 10 * num_parallel_games,
+                    'search_s': t_search_total, 'loop_s': t_move_total, 'nn_wait_s': nn_evaluator._wait_s,
+                })
+                t_search_total = t_move_total = nn_evaluator._wait_s = 0.0
         except Exception as e:
             if stop_event.is_set():
                 break
@@ -735,20 +780,35 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
     
     samples_collected_since_last_train = 0
     time_last_train = time.time()
+    last_fill_report = time.time()
 
-    while not stop_event.is_set():
-        new_samples = 0
-        while True:
+    # Drain the data queue continuously in a background thread. Polling it between
+    # training steps only picked up what fit in the queue's pipe (a couple of games),
+    # so finished games backed up in the actors' memory and reached the buffer late.
+    buffer_lock = threading.Lock()
+    ingested = {"pending": 0, "total": 0}
+
+    def ingest_games():
+        while not stop_event.is_set():
             try:
-                game_data = data_queue.get_nowait()
-                # Each item is a batched game: list of (fen, move_count, halfmove_clock, nz_i, nz_v, value)
-                # Store SPARSE policies in buffer (~300 bytes vs 18.7KB dense per entry)
+                game_data = data_queue.get(timeout=0.5)
+            except Empty:
+                continue
+            # Each item is a batched game: list of (fen, move_count, halfmove_clock, nz_i, nz_v, value)
+            # Store SPARSE policies in buffer (~300 bytes vs 18.7KB dense per entry)
+            with buffer_lock:
                 for fen, move_count, halfmove_clock, nz_i, nz_v, value in game_data:
                     replay_buffer.add([fen, move_count, halfmove_clock, nz_i, nz_v, value])
-                    new_samples += 1
-            except Empty:
-                break
-        
+                ingested["pending"] += len(game_data)
+                ingested["total"] += len(game_data)
+
+    threading.Thread(target=ingest_games, name="ingest", daemon=True).start()
+
+    while not stop_event.is_set():
+        with buffer_lock:
+            new_samples = ingested["pending"]
+            ingested["pending"] = 0
+
         if not training_started:
             if len(replay_buffer) >= min_batch_size:
                 print("[Trainer] Minimum buffer size reached. Starting training.")
@@ -756,10 +816,15 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
                 time_last_train = time.time() # Reset timer when training actually starts
                 samples_collected_since_last_train = 0 # Reset counter to avoid initial spike
             else:
+                if time.time() - last_fill_report >= 30:
+                    print(f"[Trainer] Filling replay buffer: {len(replay_buffer):,} / {min_batch_size:,} positions")
+                    last_fill_report = time.time()
                 time.sleep(1)
                 continue
-        
+
         samples_collected_since_last_train += new_samples
+        if samples_collected_since_last_train < batch_size:
+            time.sleep(0.005)
 
         if samples_collected_since_last_train >= batch_size:
             target_ratio = config.get("train_ratio", 1.0)
@@ -771,7 +836,8 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
 
             for i in range(num_updates):
                 update_t0 = time.time() # Bug 3: local timer for each update
-                samples = replay_buffer.sample(batch_size)
+                with buffer_lock:
+                    samples = replay_buffer.sample(batch_size)
                 fen_states, move_counts, halfmove_clocks, nz_indices, nz_values, values = zip(*samples)
 
                 state_array = ChessBoard.batch_to_feature_planes(list(fen_states), list(move_counts), list(halfmove_clocks))
@@ -829,6 +895,7 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
                             "value/std_pred": pred_value.std().item(),
                             "value/mean_target": value_batch.mean().item(),
                             "buffer/size": len(replay_buffer),
+                            "buffer/ingested_total": ingested["total"],
                             "buffer/queue": data_queue.qsize(),
                             "train/lr": optimizer.param_groups[0]['lr'],
                             "stats/samples_per_sec": samples_per_sec,
@@ -849,7 +916,7 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
                     if config.get("save_replay_buffer", True):
                         replay_buffer_path = os.path.join(checkpoint_dir, f"replay_{step:06d}.pkl")
                         try:
-                            with open(replay_buffer_path, 'wb') as f:
+                            with open(replay_buffer_path, 'wb') as f, buffer_lock:
                                 pickle.dump(replay_buffer, f)
                             # print(f"[Trainer] Saved replay buffer to {replay_buffer_path}")
                         except Exception as e:
@@ -870,7 +937,7 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
     try:
         if config.get("save_replay_buffer", True):
             replay_buffer_path = os.path.join(checkpoint_dir, f"replay_{step:06d}.pkl")
-            with open(replay_buffer_path, 'wb') as f:
+            with open(replay_buffer_path, 'wb') as f, buffer_lock:
                 pickle.dump(replay_buffer, f)
             print(f"[Trainer] Saved final replay buffer to {replay_buffer_path}")
     except Exception as e:
