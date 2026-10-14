@@ -2,7 +2,7 @@
 import math
 import argparse
 import wandb
-from collections import Counter
+from collections import Counter, deque
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -271,18 +271,68 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
     value_global = np.ndarray((total_games,), dtype=np.float32, buffer=shm.buf, offset=offsets['global_value'])
     legal_index_global = np.ndarray((total_games, MAX_LEGAL_MOVES), dtype=np.int16, buffer=shm.buf, offset=offsets['global_legal_index'])
 
-    # Pinned memory for fast Selective Copy
-    pinned_feats = torch.empty(total_games, NUM_INPUT_PLANES, 8, 8, dtype=torch.float16, pin_memory=True)
-    pinned_idx = torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.int16, pin_memory=True)
-    pinned_pol = torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.float16, pin_memory=True)
-    pinned_val = torch.empty(total_games, 1, dtype=torch.float32, pin_memory=True)
-    
-    # GPU buffers for overlap
+    # Rounds in flight at once. Each has its own pinned buffers; all run on one CUDA
+    # stream, so the GPU executes them in order, but gathering the next round's inputs
+    # and returning the previous round's outputs overlap with GPU compute.
+    depth = max(1, config.get("inference_pipeline_depth", 2))
+    slots = [{
+        "feats": torch.empty(total_games, NUM_INPUT_PLANES, 8, 8, dtype=torch.float16, pin_memory=True),
+        "idx": torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.int16, pin_memory=True),
+        "pol": torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.float16, pin_memory=True),
+        "val": torch.empty(total_games, 1, dtype=torch.float32, pin_memory=True),
+        "done": torch.cuda.Event(),
+    } for _ in range(depth)]
+    free_slots = deque(slots)
+    in_flight = deque()  # (slot, actor ids, rows)
+    IN_PROGRESS = 3      # status: request taken by the server, response pending
+
+    # GPU buffers (rounds are serialised on s_comp, so one set is enough)
     gpu_feats = torch.empty(total_games, NUM_INPUT_PLANES, 8, 8, dtype=torch.bfloat16, device=device)
     gpu_idx = torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.int16, device=device)
-    
-    # Streams for overlapping H2D, Compute, D2H
     s_comp = torch.cuda.Stream()
+
+    stats = {"rounds": 0, "actors": 0, "gather_s": 0.0, "wait_s": 0.0, "scatter_s": 0.0}
+    stats_t0 = time.perf_counter()
+
+    def launch(actor_ids):
+        t0 = time.perf_counter()
+        slot = free_slots.popleft()
+        status_global[actor_ids] = IN_PROGRESS
+        rows = len(actor_ids) * games_per_actor
+        for k, aid in enumerate(actor_ids):
+            src, dst = aid * games_per_actor, k * games_per_actor
+            slot["feats"][dst:dst+games_per_actor].copy_(torch.from_numpy(features_global[src:src+games_per_actor]))
+            slot["idx"][dst:dst+games_per_actor].copy_(torch.from_numpy(legal_index_global[src:src+games_per_actor]))
+        with torch.cuda.stream(s_comp):
+            gpu_feats[:rows].copy_(slot["feats"][:rows], non_blocking=True)
+            gpu_idx[:rows].copy_(slot["idx"][:rows], non_blocking=True)
+            with torch.inference_mode(), torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=use_amp):
+                p, v = net(gpu_feats[:rows], output_policy_in_prob=True)
+            # D2H Transfer: only the probabilities at each position's legal moves
+            p = torch.gather(p, 1, gpu_idx[:rows].long())
+            slot["pol"][:rows].copy_(p.half(), non_blocking=True)
+            slot["val"][:rows].copy_(v.float(), non_blocking=True)
+            slot["done"].record(s_comp)
+        in_flight.append((slot, actor_ids, rows))
+        stats["rounds"] += 1
+        stats["actors"] += len(actor_ids)
+        stats["gather_s"] += time.perf_counter() - t0
+
+    def finish():
+        slot, actor_ids, rows = in_flight.popleft()
+        t0 = time.perf_counter()
+        slot["done"].synchronize()
+        t1 = time.perf_counter()
+        res_pol = slot["pol"][:rows].numpy()
+        res_val = slot["val"][:rows].numpy().reshape(-1)
+        for k, aid in enumerate(actor_ids):
+            src, dst = k * games_per_actor, aid * games_per_actor
+            policy_global[dst:dst+games_per_actor] = res_pol[src:src+games_per_actor]
+            value_global[dst:dst+games_per_actor] = res_val[src:src+games_per_actor]
+            status_global[aid] = 2 # Signal ResponseReady
+        free_slots.append(slot)
+        stats["wait_s"] += t1 - t0
+        stats["scatter_s"] += time.perf_counter() - t1
 
     # Wait for initial model weights
     while not stop_event.is_set():
@@ -293,64 +343,48 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
         except Empty: continue
 
     while not stop_event.is_set():
-        # Check for model updates
-        try:
-            while True:
-                state_dict = model_update_queue.get_nowait()
-                net.load_state_dict(state_dict)
-        except Empty: pass
+        # Check for model updates (weights are copied in place: drain in-flight rounds first)
+        if not model_update_queue.empty():
+            while in_flight:
+                finish()
+            try:
+                while True:
+                    state_dict = model_update_queue.get_nowait()
+                    net.load_state_dict(state_dict)
+            except Empty: pass
 
-        # 1. POLL READY ACTORS
-        ready_indices = np.where(status_global == 1)[0]
-        if len(ready_indices) == 0:
+        now = time.perf_counter()
+        if now - stats_t0 >= 30.0:
+            dt = now - stats_t0
+            r = max(1, stats["rounds"])
+            print(f"[Inference] rounds/s={stats['rounds']/dt:.1f} actors/round={stats['actors']/r:.2f} "
+                  f"gather={1000*stats['gather_s']/r:.2f}ms wait_gpu={1000*stats['wait_s']/r:.2f}ms "
+                  f"scatter={1000*stats['scatter_s']/r:.2f}ms depth={depth}", flush=True)
+            stats = dict.fromkeys(stats, 0)
+            stats_t0 = now
+
+        # Return finished rounds first, so their actors can start their next simulation
+        if in_flight and (in_flight[0][0]["done"].query() or not free_slots):
+            finish()
+            continue
+
+        ready_indices = np.flatnonzero(status_global == 1)
+        if len(ready_indices) == 0 or not free_slots:
             time.sleep(0)
             continue
 
-        # Dynamic Batching: Wait for more actors (short wait for small models)
-        if len(ready_indices) < (num_actors // 2):
-            t_w = time.perf_counter()
-            while len(ready_indices) < (num_actors // 2) and (time.perf_counter() - t_w < 0.0004):
-                ready_indices = np.where(status_global == 1)[0]
-
-        # 2. SELECTIVE GATHER (SHM -> Pinned CPU)
-        offset = 0
-        for aid in ready_indices:
-            src_start = aid * games_per_actor
-            pinned_feats[offset:offset+games_per_actor].copy_(torch.from_numpy(features_global[src_start:src_start+games_per_actor]))
-            pinned_idx[offset:offset+games_per_actor].copy_(torch.from_numpy(legal_index_global[src_start:src_start+games_per_actor]))
-            offset += games_per_actor
-        
-        actual_size = offset
-
-        # 3. PIPELINED EXECUTION
-        with torch.cuda.stream(s_comp):
-            # H2D Transfer
-            gpu_feats[:actual_size].copy_(pinned_feats[:actual_size], non_blocking=True)
-            gpu_idx[:actual_size].copy_(pinned_idx[:actual_size], non_blocking=True)
-            
-            # Compute
-            with torch.inference_mode(), torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=use_amp):
-                p, v = net(gpu_feats[:actual_size], output_policy_in_prob=True)
-            
-            # D2H Transfer: only the probabilities at each position's legal moves
-            p = torch.gather(p, 1, gpu_idx[:actual_size].long())
-            pinned_pol[:actual_size].copy_(p.half(), non_blocking=True)
-            pinned_val[:actual_size].copy_(v.float(), non_blocking=True)
-
-        # Synchronize before scattering back to SHM
-        torch.cuda.synchronize()
-
-        # 4. SELECTIVE SCATTER (Pinned CPU -> SHM)
-        res_pol = pinned_pol[:actual_size].numpy()
-        res_val = pinned_val[:actual_size].numpy().reshape(-1)
-        
-        offset = 0
-        for aid in ready_indices:
-            dst_start = aid * games_per_actor
-            policy_global[dst_start:dst_start+games_per_actor] = res_pol[offset:offset+games_per_actor]
-            value_global[dst_start:dst_start+games_per_actor] = res_val[offset:offset+games_per_actor]
-            offset += games_per_actor
-            status_global[aid] = 2 # Signal ResponseReady
+        if not in_flight:
+            # GPU idle: wait briefly for more actors to batch with (short wait for small models)
+            if len(ready_indices) < (num_actors // 2):
+                t_w = time.perf_counter()
+                while len(ready_indices) < (num_actors // 2) and (time.perf_counter() - t_w < 0.0004):
+                    ready_indices = np.flatnonzero(status_global == 1)
+            launch(ready_indices)
+        elif len(ready_indices) >= num_actors // 2:
+            # GPU busy: queue the next round behind the current one
+            launch(ready_indices)
+        else:
+            time.sleep(0)
 
     shm.close()
     print("[Inference] Shutdown complete.")
@@ -1141,6 +1175,7 @@ if __name__ == "__main__":
     parser.add_argument("--c-scale", type=float, default=0.1, help="Gumbel c_scale parameter (mctx default 0.1)")
     parser.add_argument("--max-considered", type=int, dest="max_num_considered_actions", default=16, help="Gumbel root actions considered by sequential halving")
     parser.add_argument("--mcts-simulations", type=int, default=16, help="MCTS simulations per move")
+    parser.add_argument("--inference-pipeline-depth", type=int, default=2, help="inference rounds in flight at once (1 = no overlap)")
     parser.add_argument("--inference-cpu-threads", type=int, default=2, help="torch CPU threads in the inference server")
     parser.add_argument("--replay-buffer-size", type=int, default=200000, help="Replay buffer capacity (positions)")
 
