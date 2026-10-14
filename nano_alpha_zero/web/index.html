@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nano-alpha-zero</title>
+<style>
+:root {
+  --bg: #f2f3ef; --fg: #1b201d; --muted: #5d6761; --panel: #e6e9e3; --rule: #d3d8d0;
+  --light: #e9e6d6; --dark: #6f8f6a; --accent: #2f6b4f; --last: rgba(214, 180, 60, 0.45);
+  --sel: rgba(47, 107, 79, 0.55); --check: rgba(200, 50, 40, 0.65); --dot: rgba(20, 40, 30, 0.35);
+  --evalw: #f7f7f2; --evalb: #2a2f2c;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #131715; --fg: #e3e8e4; --muted: #98a39c; --panel: #1c221f; --rule: #2c3430;
+    --light: #c9c6b4; --dark: #557452; --accent: #74c39a; --dot: rgba(10, 20, 15, 0.45);
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 var(--font); padding: 24px max(16px, env(safe-area-inset-left)); }
+.app { display: grid; grid-template-columns: auto minmax(260px, 340px); gap: 24px; justify-content: center; align-items: start; }
+@media (max-width: 860px) { .app { grid-template-columns: 1fr; justify-items: center; } }
+.boardwrap { display: flex; gap: 10px; }
+.evalbar { width: 18px; background: var(--evalb); position: relative; border-radius: 3px; overflow: hidden; }
+.evalbar .w { position: absolute; left: 0; right: 0; background: var(--evalw); transition: height .4s; }
+.board { width: min(88vw, 600px); aspect-ratio: 1; display: grid; grid-template-columns: repeat(8, 1fr); border-radius: 4px; overflow: hidden; box-shadow: 0 4px 18px rgba(0,0,0,.18); user-select: none; }
+.sq { position: relative; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.sq.l { background: var(--light); } .sq.d { background: var(--dark); }
+.sq.last::before, .sq.sel::before, .sq.check::before { content: ""; position: absolute; inset: 0; }
+.sq.last::before { background: var(--last); }
+.sq.sel::before { background: var(--sel); }
+.sq.check::before { background: radial-gradient(circle, var(--check) 30%, transparent 75%); }
+.sq .dot { position: absolute; width: 28%; height: 28%; border-radius: 50%; background: var(--dot); z-index: 2; }
+.sq .ring { position: absolute; inset: 4%; border-radius: 50%; border: 5px solid var(--dot); z-index: 2; }
+.pc { position: relative; z-index: 1; font-size: min(9.5vw, 64px); line-height: 1; font-family: "Segoe UI Symbol", "DejaVu Sans", "Noto Sans Symbols2", serif; }
+.pc.w { color: #fbfbf6; text-shadow: 0 0 1px #000, 0 0 1px #000, 0 1px 2px rgba(0,0,0,.6); }
+.pc.b { color: #161a18; text-shadow: 0 0 1px rgba(255,255,255,.35); }
+.coord { position: absolute; font: 600 11px var(--mono); opacity: .7; z-index: 1; }
+.coord.f { right: 3px; bottom: 1px; } .coord.r { left: 3px; top: 1px; }
+.sq.l .coord { color: var(--dark); } .sq.d .coord { color: var(--light); }
+
+.side { display: grid; gap: 14px; width: min(88vw, 340px); }
+h1 { font-size: 20px; margin: 0; letter-spacing: -.01em; }
+.sub { color: var(--muted); font-size: 13px; margin-top: -10px; }
+.card { background: var(--panel); border-radius: 6px; padding: 12px 14px; display: grid; gap: 10px; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+button, select { font: inherit; border: 1px solid var(--rule); background: var(--bg); color: var(--fg); padding: 6px 12px; border-radius: 5px; cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; }
+label { color: var(--muted); font-size: 13px; }
+.status { font-weight: 600; min-height: 1.5em; }
+.status.over { color: var(--accent); font-size: 17px; }
+.think { font-size: 13px; color: var(--muted); }
+.think b { color: var(--fg); }
+.cands { display: grid; grid-template-columns: auto 1fr auto; gap: 2px 8px; font: 13px var(--mono); align-items: center; }
+.cands .bar { height: 6px; background: var(--accent); border-radius: 3px; }
+.moves { font: 13px var(--mono); max-height: 240px; overflow-y: auto; display: grid; grid-template-columns: 2.5em 1fr 1fr; gap: 1px 6px; }
+.moves .n { color: var(--muted); }
+.promo { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: flex; align-items: center; justify-content: center; z-index: 10; }
+.promo div { background: var(--panel); padding: 12px; border-radius: 8px; display: flex; gap: 8px; }
+.promo button { font-size: 40px; line-height: 1; padding: 6px 12px; font-family: "Segoe UI Symbol", "DejaVu Sans", serif; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="boardwrap">
+    <div class="evalbar" title="Engine's estimate of White's chances"><div class="w" id="evalw"></div></div>
+    <div class="board" id="board"></div>
+  </div>
+  <div class="side">
+    <div><h1>nano-alpha-zero</h1></div>
+    <div class="sub" id="sub">Gumbel MCTS · pure self-play</div>
+    <div class="card">
+      <div class="status" id="status"></div>
+      <div class="think" id="think"></div>
+      <div class="cands" id="cands"></div>
+    </div>
+    <div class="card">
+      <div class="row">
+        <button class="primary" id="newWhite">New game as White</button>
+        <button id="newBlack">as Black</button>
+      </div>
+      <div class="row">
+        <label for="sims">Engine search</label>
+        <select id="sims">
+          <option value="4">4 sims (network only)</option>
+          <option value="16">16 sims</option>
+          <option value="32">32 sims (training)</option>
+          <option value="128">128 sims</option>
+          <option value="400">400 sims</option>
+          <option value="800">800 sims</option>
+        </select>
+        <button id="undo">Undo</button>
+      </div>
+    </div>
+    <div class="card">
+      <label>Moves</label>
+      <div class="moves" id="moves"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const GLYPH = { k: "♚", q: "♛", r: "♜", b: "♝", n: "♞", p: "♟" };
+let state = null, selected = null, busy = false;
+
+function parseFen(fen) {
+  const map = {};
+  const rows = fen.split(" ")[0].split("/");
+  rows.forEach((row, i) => {
+    let f = 0;
+    for (const ch of row) {
+      if (/\d/.test(ch)) { f += +ch; continue; }
+      map["abcdefgh"[f] + (8 - i)] = ch;
+      f++;
+    }
+  });
+  return map;
+}
+
+function render() {
+  if (!state) return;
+  const pieces = parseFen(state.fen);
+  const flip = state.human === "black";
+  const board = document.getElementById("board");
+  board.innerHTML = "";
+  const files = flip ? "hgfedcba" : "abcdefgh";
+  const ranks = flip ? "12345678" : "87654321";
+  const targets = selected ? state.legal.filter(m => m.startsWith(selected)).map(m => m.slice(2, 4)) : [];
+  const kingInCheck = state.check ? Object.keys(pieces).find(s => pieces[s] === (state.turn === "white" ? "K" : "k")) : null;
+  for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++) {
+    const sq = files[f] + ranks[r];
+    const light = ("abcdefgh".indexOf(sq[0]) + +sq[1]) % 2 === 1;
+    const d = document.createElement("div");
+    d.className = "sq " + (light ? "l" : "d");
+    if (state.last && (state.last.slice(0, 2) === sq || state.last.slice(2, 4) === sq)) d.classList.add("last");
+    if (sq === selected) d.classList.add("sel");
+    if (sq === kingInCheck) d.classList.add("check");
+    const p = pieces[sq];
+    if (p) {
+      const s = document.createElement("span");
+      s.className = "pc " + (p === p.toUpperCase() ? "w" : "b");
+      s.textContent = GLYPH[p.toLowerCase()];
+      d.appendChild(s);
+    }
+    if (targets.includes(sq)) {
+      const t = document.createElement("span");
+      t.className = p ? "ring" : "dot";
+      d.appendChild(t);
+    }
+    if (r === 7) { const c = document.createElement("span"); c.className = "coord f"; c.textContent = sq[0]; d.appendChild(c); }
+    if (f === 0) { const c = document.createElement("span"); c.className = "coord r"; c.textContent = sq[1]; d.appendChild(c); }
+    d.addEventListener("click", () => clickSquare(sq, pieces));
+    board.appendChild(d);
+  }
+
+  // eval bar: share of White's chances, drawn from the human's side of the board
+  const whiteShare = (state.eval_white + 1) / 2;
+  const w = document.getElementById("evalw");
+  w.style.height = (100 * whiteShare).toFixed(1) + "%";
+  w.style.top = flip ? "0" : ""; w.style.bottom = flip ? "" : "0";
+
+  const st = document.getElementById("status");
+  st.className = "status" + (state.result ? " over" : "");
+  if (state.result) st.textContent = state.result + (state.status !== "Checkmate" ? " (" + state.status.replace(/([A-Z])/g, " $1").trim() + ")" : " by checkmate");
+  else if (busy) st.textContent = "Engine is thinking…";
+  else st.textContent = (state.turn === state.human ? "Your move" : "Engine to move") + (state.check ? " · check" : "");
+
+  const th = state.thinking;
+  document.getElementById("think").innerHTML = th
+    ? `Engine played <b>${th.move}</b> · ${th.sims} sims · ${th.ms} ms · White's chances ${Math.round(100 * whiteShare)}%`
+    : `White's chances ${Math.round(100 * whiteShare)}%`;
+  const cands = document.getElementById("cands");
+  cands.innerHTML = "";
+  if (th) for (const c of th.top) {
+    cands.insertAdjacentHTML("beforeend", `<span>${c.san}</span><span class="bar" style="width:${Math.max(2, 100 * c.p)}%"></span><span>${Math.round(100 * c.p)}%</span>`);
+  }
+
+  const mv = document.getElementById("moves");
+  mv.innerHTML = "";
+  for (let i = 0; i < state.moves.length; i += 2) {
+    mv.insertAdjacentHTML("beforeend", `<span class="n">${i / 2 + 1}.</span><span>${state.moves[i]}</span><span>${state.moves[i + 1] || ""}</span>`);
+  }
+  mv.scrollTop = mv.scrollHeight;
+  document.getElementById("sims").value = String(state.sims);
+  for (const id of ["newWhite", "newBlack", "undo"]) document.getElementById(id).disabled = busy;
+}
+
+function clickSquare(sq, pieces) {
+  if (busy || !state || state.result || state.turn !== state.human) return;
+  const own = pieces[sq] && ((pieces[sq] === pieces[sq].toUpperCase()) === (state.human === "white"));
+  if (selected && state.legal.some(m => m.startsWith(selected + sq))) {
+    const options = state.legal.filter(m => m.startsWith(selected + sq));
+    if (options.length > 1) return choosePromotion(options);
+    return sendMove(options[0]);
+  }
+  selected = own ? (selected === sq ? null : sq) : null;
+  render();
+}
+
+function choosePromotion(options) {
+  const div = document.createElement("div");
+  div.className = "promo";
+  const inner = document.createElement("div");
+  for (const piece of ["q", "r", "b", "n"]) {
+    const m = options.find(o => o.endsWith(piece));
+    if (!m) continue;
+    const b = document.createElement("button");
+    b.textContent = GLYPH[piece];
+    b.onclick = () => { div.remove(); sendMove(m); };
+    inner.appendChild(b);
+  }
+  div.appendChild(inner);
+  div.onclick = e => { if (e.target === div) div.remove(); };
+  document.body.appendChild(div);
+}
+
+async function api(path, body) {
+  const res = await fetch(path, { method: body ? "POST" : "GET", headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+async function act(path, body, optimistic) {
+  busy = true; selected = null;
+  if (optimistic) optimistic();
+  render();
+  try { state = await api(path, body); }
+  catch (e) { alertStatus(e.message); }
+  busy = false; render();
+}
+
+function alertStatus(msg) { document.getElementById("status").textContent = msg; }
+
+function sendMove(uci) {
+  // show the human's move immediately; the server's reply replaces it with the real position
+  act("/api/move", { uci }, () => {
+    const p = parseFen(state.fen);
+    p[uci.slice(2, 4)] = p[uci.slice(0, 2)];
+    delete p[uci.slice(0, 2)];
+    state = { ...state, fen: toFen(p, state.fen), last: uci, check: false, legal: [], thinking: state.thinking };
+  });
+}
+
+function toFen(map, oldFen) {
+  let out = "";
+  for (let r = 8; r >= 1; r--) {
+    let empty = 0;
+    for (const f of "abcdefgh") {
+      const p = map[f + r];
+      if (p) { if (empty) out += empty; empty = 0; out += p; } else empty++;
+    }
+    if (empty) out += empty;
+    if (r > 1) out += "/";
+  }
+  return out + " " + oldFen.split(" ").slice(1).join(" ");
+}
+
+document.getElementById("newWhite").onclick = () => act("/api/new", { color: "white", sims: +document.getElementById("sims").value });
+document.getElementById("newBlack").onclick = () => act("/api/new", { color: "black", sims: +document.getElementById("sims").value });
+document.getElementById("undo").onclick = () => act("/api/undo", {});
+document.getElementById("sims").onchange = e => act("/api/sims", { sims: +e.target.value });
+
+api("/api/state").then(s => {
+  state = s;
+  document.getElementById("sub").textContent = "Gumbel MCTS · pure self-play · " + s.model;
+  render();
+});
+</script>
+</body>
+</html>
