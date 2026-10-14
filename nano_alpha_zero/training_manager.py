@@ -122,16 +122,15 @@ class NumpyReplayBuffer:
         if self.size == 0:
             return np.array([])
         
-        # Step 4.4: Simple recency weighting. 
-        # Since it's a circular buffer, the most recent samples are near self.position-1
-        # We'll use a linear weighting based on distance from self.position
-        indices = np.arange(self.size)
-        # Distance from the 'newest' element
-        dist = (self.position - 1 - indices) % self.size
-        weights = np.exp(-dist / self.capacity * 5.0) # Decay constant of 0.2 buffer size
-        weights /= weights.sum()
-        
-        selected_indices = np.random.choice(self.size, size=batch_size, p=weights, replace=True)
+        # Recency weighting: P(age d) ∝ exp(-rate * d), d = distance from the newest entry,
+        # decay constant 0.2 of the capacity. Sample the age by inverting the CDF of the
+        # exponential truncated to [0, size); flooring gives exactly the discrete weights.
+        # O(batch_size) instead of building a weight per entry (46 ms/step at 2M entries).
+        rate = 5.0 / self.capacity
+        u = np.random.random(batch_size)
+        dist = np.floor(-np.log1p(-u * -np.expm1(-rate * self.size)) / rate).astype(np.int64)
+        dist = np.minimum(dist, self.size - 1)
+        selected_indices = (self.position - 1 - dist) % self.size
         return self.buffer[selected_indices]
 
     def __len__(self):
