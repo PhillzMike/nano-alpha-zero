@@ -7,12 +7,14 @@ Single-process HTTP server (standard library only). The engine uses the same Gum
 search as self-play, with the root noise turned off so it plays its best move.
 """
 import argparse
+import datetime
 import json
 import os
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import chess
+import chess.pgn
 import numpy as np
 import torch
 
@@ -142,7 +144,27 @@ class Game:
             "thinking": self.thinking,
             "sims": self.sims,
             "model": self.model_name,
+            "pgn": self.pgn(result),
         }
+
+    def pgn(self, result_text):
+        game = chess.pgn.Game.from_board(self.pc)
+        engine = f"nano-alpha-zero {self.model_name.replace('.pt', '')} ({self.sims} sims)"
+        status = self.status()
+        if status == "Checkmate":
+            result = "1-0" if self.pc.turn == chess.BLACK else "0-1"
+        elif status != "Ongoing":
+            result = "1/2-1/2"
+        else:
+            result = "*"
+        game.headers.update({
+            "Event": "Human vs nano-alpha-zero", "Site": "local",
+            "Date": datetime.date.today().strftime("%Y.%m.%d"),
+            "White": "Human" if self.human == chess.WHITE else engine,
+            "Black": "Human" if self.human == chess.BLACK else engine,
+            "Result": result,
+        })
+        return str(game)
 
 
 def make_handler(game):

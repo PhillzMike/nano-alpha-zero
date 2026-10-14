@@ -60,6 +60,7 @@ label { color: var(--muted); font-size: 13px; }
 .cands .bar { height: 6px; background: var(--accent); border-radius: 3px; }
 .moves { font: 13px var(--mono); max-height: 240px; overflow-y: auto; display: grid; grid-template-columns: 2.5em 1fr 1fr; gap: 1px 6px; }
 .moves .n { color: var(--muted); }
+textarea { width: 100%; font: 12px var(--mono); background: var(--bg); color: var(--fg); border: 1px solid var(--rule); border-radius: 5px; padding: 6px; resize: vertical; }
 .promo { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: flex; align-items: center; justify-content: center; z-index: 10; }
 .promo div { background: var(--panel); padding: 12px; border-radius: 8px; display: flex; gap: 8px; }
 .promo button { font-size: 40px; line-height: 1; padding: 6px 12px; font-family: "Segoe UI Symbol", "DejaVu Sans", serif; }
@@ -99,8 +100,12 @@ label { color: var(--muted); font-size: 13px; }
       </div>
     </div>
     <div class="card">
-      <label>Moves</label>
+      <div class="row" style="justify-content: space-between">
+        <label>Moves</label>
+        <button id="copyPgn">Copy PGN</button>
+      </div>
       <div class="moves" id="moves"></div>
+      <textarea id="pgnText" rows="6" readonly hidden aria-label="PGN of this game"></textarea>
     </div>
   </div>
 </div>
@@ -264,6 +269,18 @@ function toFen(map, oldFen) {
 
 document.getElementById("newWhite").onclick = () => act("/api/new", { color: "white", sims: +document.getElementById("sims").value });
 document.getElementById("newBlack").onclick = () => act("/api/new", { color: "black", sims: +document.getElementById("sims").value });
+document.getElementById("copyPgn").onclick = async () => {
+  if (!state) return;
+  const btn = document.getElementById("copyPgn"), box = document.getElementById("pgnText");
+  try {
+    await navigator.clipboard.writeText(state.pgn);
+    btn.textContent = "Copied";
+    setTimeout(() => { btn.textContent = "Copy PGN"; }, 1500);
+  } catch (e) {
+    // clipboard blocked: show the PGN selected so it can be copied by hand
+    box.value = state.pgn; box.hidden = false; box.focus(); box.select();
+  }
+};
 document.getElementById("undo").onclick = () => act("/api/undo", {});
 document.getElementById("sims").onchange = e => act("/api/sims", { sims: +e.target.value });
 
