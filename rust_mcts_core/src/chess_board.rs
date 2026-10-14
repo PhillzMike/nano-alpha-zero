@@ -398,15 +398,78 @@ impl PyChessBoard {
 
 impl PyChessBoard {
     pub fn to_feature_planes_f16(&self) -> [[[half::f16; 8]; 8]; NUM_INPUT_PLANES] {
-        let f32_planes = self.to_feature_planes();
         let mut planes = [[[half::f16::ZERO; 8]; 8]; NUM_INPUT_PLANES];
-        for p in 0..NUM_INPUT_PLANES {
-            for r in 0..8 {
-                for c in 0..8 {
-                    planes[p][r][c] = half::f16::from_f32(f32_planes[p][r][c]);
+        let (current_player_color, opponent_color) = match self.turn() {
+            Player::White => (Color::White, Color::Black),
+            Player::Black => (Color::Black, Color::White),
+        };
+
+        let mut plane_idx = 0;
+
+        // --- 12 Planes for Piece Positions ---
+        for color in [current_player_color, opponent_color] {
+            for piece in [
+                Piece::Pawn,
+                Piece::Knight,
+                Piece::Bishop,
+                Piece::Rook,
+                Piece::Queen,
+                Piece::King,
+            ] {
+                let bitboard = self.board.color_combined(color) & self.board.pieces(piece);
+                for sq in bitboard {
+                    let rank = sq.get_rank().to_index();
+                    let file = sq.get_file().to_index();
+                    planes[plane_idx][rank][file] = half::f16::from_f32(1.0);
                 }
+                plane_idx += 1;
             }
         }
+
+        // --- 4 Planes for Castling Rights ---
+        let current_player_rights = self.board.castle_rights(current_player_color);
+        if current_player_rights.has_kingside() {
+            planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
+        }
+        plane_idx += 1;
+        if current_player_rights.has_queenside() {
+            planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
+        }
+        plane_idx += 1;
+
+        let opponent_rights = self.board.castle_rights(opponent_color);
+        if opponent_rights.has_kingside() {
+            planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
+        }
+        plane_idx += 1;
+        if opponent_rights.has_queenside() {
+            planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
+        }
+        plane_idx += 1;
+
+        // --- 1 Plane for En Passant ---
+        if let Some(ep_square) = self.board.en_passant() {
+            let rank = ep_square.get_rank().to_index();
+            let file = ep_square.get_file().to_index();
+            planes[plane_idx][rank][file] = half::f16::from_f32(1.0);
+        }
+        plane_idx += 1;
+
+        // --- 1 Plane for Player Color ---
+        if current_player_color == Color::White {
+            planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
+        }
+        plane_idx += 1;
+
+        // --- 1 Plane for Move Count ---
+        let normalized_move_count = half::f16::from_f32(self.move_count as f32 / MAX_MOVES as f32);
+        planes[plane_idx] = [[normalized_move_count; 8]; 8];
+        plane_idx += 1;
+
+        // --- 1 Plane for Halfmove Clock ---
+        let normalized_halfmove_clock = half::f16::from_f32(self.halfmove_clock as f32 / 100.0);
+        planes[plane_idx] = [[normalized_halfmove_clock; 8]; 8];
+
         planes
     }
 

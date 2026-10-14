@@ -137,45 +137,60 @@ class NumpyReplayBuffer:
         return self.size
 
 class SharedMemoryChannel:
-    """Zero-copy shared memory channel between an actor and the inference server.
-    
-    Replaces queue-based ProxyEvaluator with direct shared memory reads/writes
-    and lightweight mp.Event synchronization for the actor<>inference hot path.
-    """
+    """Zero-copy shared memory channel using a global contiguous block."""
     
     @staticmethod
-    def compute_shm_size(games_per_actor):
-        """Compute total shared memory size in bytes for one actor."""
-        features_count = games_per_actor * NUM_INPUT_PLANES * 8 * 8
-        policy_count = games_per_actor * POLICY_SIZE
-        value_count = games_per_actor
-        meta_count = 1  # batch size (int32)
-        # features and policy stored as float16 (2 bytes), value/meta as float32/int32 (4 bytes)
-        return (features_count + policy_count) * 2 + value_count * 4 + meta_count * 4
+    def compute_shm_size(num_actors, games_per_actor):
+        """Compute total shared memory size for ALL actors combined."""
+        # Header: status (int32) + batch_sizes (int32) per actor
+        header_size = (num_actors * 4) + (num_actors * 4)
+        
+        # Data regions
+        total_games = num_actors * games_per_actor
+        feat_bytes = total_games * NUM_INPUT_PLANES * 8 * 8 * 2 # float16
+        pol_bytes = total_games * POLICY_SIZE * 2 # float16
+        val_bytes = total_games * 4 # float32
+        
+        return header_size + feat_bytes + pol_bytes + val_bytes
 
     @staticmethod
-    def compute_offsets(games_per_actor):
-        """Returns byte offsets for each region in the shared memory block."""
-        feat_bytes = games_per_actor * NUM_INPUT_PLANES * 8 * 8 * 2  # float16
-        pol_bytes = games_per_actor * POLICY_SIZE * 2  # float16
-        val_bytes = games_per_actor * 4
+    def compute_offsets(actor_id, num_actors, games_per_actor):
+        """Returns byte offsets for a specific actor's window in the global block."""
+        total_games = num_actors * games_per_actor
+        
+        status_base = 0
+        bs_base = num_actors * 4
+        feat_base = (num_actors * 8)
+        pol_base = feat_base + (total_games * NUM_INPUT_PLANES * 8 * 8 * 2)
+        val_base = pol_base + (total_games * POLICY_SIZE * 2)
+        
+        gpa = games_per_actor
         return {
-            'features': 0,
-            'policy': feat_bytes,
-            'value': feat_bytes + pol_bytes,
-            'batch_size': feat_bytes + pol_bytes + val_bytes,
+            'status': status_base + (actor_id * 4),
+            'batch_size': bs_base + (actor_id * 4),
+            'features': feat_base + (actor_id * gpa * NUM_INPUT_PLANES * 8 * 8 * 2),
+            'policy': pol_base + (actor_id * gpa * POLICY_SIZE * 2),
+            'value': val_base + (actor_id * gpa * 4),
+            # Global views for inference server
+            'global_features': feat_base,
+            'global_policy': pol_base,
+            'global_value': val_base,
+            'global_status': status_base,
+            'global_bs': bs_base,
         }
 
-    def __init__(self, actor_id, games_per_actor, shm_name, request_ready, response_ready, stop_event=None):
+    def __init__(self, actor_id, num_actors, games_per_actor, shm_name, stop_event=None):
         self.actor_id = actor_id
+        self.num_actors = num_actors
         self.games_per_actor = games_per_actor
-        self.request_ready = request_ready
-        self.response_ready = response_ready
         self.stop_event = stop_event
 
         self.shm = shared_memory.SharedMemory(name=shm_name, create=False)
-        offsets = self.compute_offsets(games_per_actor)
+        offsets = self.compute_offsets(actor_id, num_actors, games_per_actor)
 
+        # Actor's private views into the global block
+        self.status_view = np.ndarray((1,), dtype=np.int32, buffer=self.shm.buf, offset=offsets['status'])
+        self.batch_size_view = np.ndarray((1,), dtype=np.int32, buffer=self.shm.buf, offset=offsets['batch_size'])
         self.features_view = np.ndarray(
             (games_per_actor, NUM_INPUT_PLANES, 8, 8),
             dtype=np.float16, buffer=self.shm.buf, offset=offsets['features']
@@ -188,226 +203,170 @@ class SharedMemoryChannel:
             (games_per_actor,),
             dtype=np.float32, buffer=self.shm.buf, offset=offsets['value']
         )
-        self.batch_size_view = np.ndarray(
-            (1,), dtype=np.int32, buffer=self.shm.buf, offset=offsets['batch_size']
-        )
 
-        self._call_count = 0
-        self._write_s = 0.0
         self._wait_s = 0.0
-        self._log_every = 250
+        self._call_count = 0
 
-    def __call__(self, board_features_batch):
-        """Actor-side: write features to shm, signal, wait for response."""
-        batch_size = board_features_batch.shape[0]
+    def __call__(self, batch_size=None):
+        if batch_size is not None:
+            self.batch_size_view[0] = batch_size
 
-        t0 = time.perf_counter()
-        self.features_view[:batch_size] = board_features_batch
-        self.batch_size_view[0] = batch_size
-        self._write_s += time.perf_counter() - t0
-
-        # Signal inference server
-        self.request_ready.set()
-
-        # Wait for response
+        self.status_view[0] = 1 # RequestReady
+        
         t1 = time.perf_counter()
-        if self.stop_event is not None:
-            while not self.response_ready.wait(timeout=0.1):
-                if self.stop_event.is_set():
-                    raise RuntimeError("Inference server exited")
-        else:
-            self.response_ready.wait()
-        self.response_ready.clear()
+        spin = 0
+        while self.status_view[0] != 2: # Wait for ResponseReady
+            spin += 1
+            if spin > 10000:
+                if self.stop_event and self.stop_event.is_set(): raise RuntimeError("Inf server died")
+                time.sleep(0)
+                spin = 0
+        
+        self.status_view[0] = 0 # Idle
         self._wait_s += time.perf_counter() - t1
-
         self._call_count += 1
-        # if self._call_count % self._log_every == 0:
-        #     avg_write = self._write_s / self._call_count * 1000
-        #     avg_wait = self._wait_s / self._call_count * 1000
-        #     print(f"[Actor {self.actor_id}] write={avg_write:.2f}ms  wait={avg_wait:.2f}ms  total={avg_write+avg_wait:.2f}ms  over {self._call_count} calls")
+        return self.policy_view, self.value_view
 
-        # Copy out before next write overwrites them
-        policy = self.policy_view[:batch_size].copy()
-        value = self.value_view[:batch_size].copy()
-        return policy, value
+    def close(self):
+        self.shm.close()
 
     def close(self):
         self.shm.close()
 
 def inference_process(shm_names, request_ready_events, response_ready_events, model_update_queue, stop_event, config):
-    """Centralized inference server using shared memory for zero-copy communication."""
-    print("[Inference] Starting.")
+    """Ultra-fast inference server using one contiguous SHM block for all actors."""
+    print("[Inference] Starting (Global Contiguous SHM mode).")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     net = AlphaZeroNet(num_residual_blocks=config["num_residual_blocks"], num_filters=config["num_filters"]).to(device)
     if device.type == 'cuda':
         print("[Inference] Compiling model...")
-        net = torch.compile(net, mode='max-autotune', fullgraph=True)
+        net = torch.compile(net, mode='max-autotune-no-cudagraphs')
     net.eval()
     use_amp = (device.type == 'cuda' and torch.cuda.is_bf16_supported())
 
     num_actors = config["num_actors"]
     games_per_actor = config["games_per_actor"]
+    total_games = num_actors * games_per_actor
 
-    # Open shared memory views for all actors
-    channels = []
-    for i in range(num_actors):
-        ch = SharedMemoryChannel(i, games_per_actor, shm_names[i],
-                                 request_ready_events[i], response_ready_events[i])
-        channels.append(ch)
+    # Open the global shared memory block
+    shm = shared_memory.SharedMemory(name=shm_names[0], create=False)
+    offsets = SharedMemoryChannel.compute_offsets(0, num_actors, games_per_actor)
 
-    # Wait for initial model weights from trainer
+    # Global views for the server
+    status_global = np.ndarray((num_actors,), dtype=np.int32, buffer=shm.buf, offset=offsets['global_status'])
+    features_global = np.ndarray((total_games, NUM_INPUT_PLANES, 8, 8), dtype=np.float16, buffer=shm.buf, offset=offsets['global_features'])
+    policy_global = np.ndarray((total_games, POLICY_SIZE), dtype=np.float16, buffer=shm.buf, offset=offsets['global_policy'])
+    value_global = np.ndarray((total_games,), dtype=np.float32, buffer=shm.buf, offset=offsets['global_value'])
+
+    # Pre-allocate pinned memory for one-shot transfer
+    input_pinned = torch.empty(total_games, NUM_INPUT_PLANES, 8, 8, dtype=torch.float16, pin_memory=True)
+    policy_staging = torch.empty(total_games, POLICY_SIZE, dtype=torch.float16, pin_memory=True)
+    value_staging = torch.empty(total_games, 1, dtype=torch.float32, pin_memory=True)
+
+def inference_process(shm_names, request_ready_events, response_ready_events, model_update_queue, stop_event, config):
+    """Pipelined inference server with Selective Batching and CUDA Streams."""
+    print("[Inference] Starting (Pipelined Selective Mode).")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    net = AlphaZeroNet(num_residual_blocks=config["num_residual_blocks"], num_filters=config["num_filters"]).to(device)
+    if device.type == 'cuda':
+        net = torch.compile(net, mode='max-autotune', fullgraph=True)
+    net.eval()
+    
+    num_actors = config["num_actors"]
+    games_per_actor = config["games_per_actor"]
+    total_games = num_actors * games_per_actor
+    use_amp = (device.type == 'cuda' and torch.cuda.is_bf16_supported())
+
+    shm = shared_memory.SharedMemory(name=shm_names[0], create=False)
+    offsets = SharedMemoryChannel.compute_offsets(0, num_actors, games_per_actor)
+    
+    status_global = np.ndarray((num_actors,), dtype=np.int32, buffer=shm.buf, offset=offsets['global_status'])
+    features_global = np.ndarray((total_games, NUM_INPUT_PLANES, 8, 8), dtype=np.float16, buffer=shm.buf, offset=offsets['global_features'])
+    policy_global = np.ndarray((total_games, POLICY_SIZE), dtype=np.float16, buffer=shm.buf, offset=offsets['global_policy'])
+    value_global = np.ndarray((total_games,), dtype=np.float32, buffer=shm.buf, offset=offsets['global_value'])
+
+    # Pinned memory for fast Selective Copy
+    pinned_feats = torch.empty(total_games, NUM_INPUT_PLANES, 8, 8, dtype=torch.float16, pin_memory=True)
+    pinned_pol = torch.empty(total_games, POLICY_SIZE, dtype=torch.float16, pin_memory=True)
+    pinned_val = torch.empty(total_games, 1, dtype=torch.float32, pin_memory=True)
+    
+    # GPU buffers for overlap
+    gpu_feats = torch.empty(total_games, NUM_INPUT_PLANES, 8, 8, dtype=torch.bfloat16, device=device)
+    
+    # Streams for overlapping H2D, Compute, D2H
+    s_comp = torch.cuda.Stream()
+
+    # Wait for initial model weights
     while not stop_event.is_set():
         try:
             state_dict = model_update_queue.get(timeout=1.0)
             net.load_state_dict(state_dict)
-            print("[Inference] Initial model weights loaded.")
             break
-        except Empty:
-            continue
-
-    _infer_call_count = 0
-    _total_forward_s = 0.0
-    _total_batch_collect_s = 0.0
-    _total_prep_s = 0.0
-    _total_post_s = 0.0
-    _total_post_copy_gpu_s = 0.0
-    _total_post_sync_s = 0.0
-    _total_post_numpy_s = 0.0
-    _total_post_shm_s = 0.0
-    _batch_size_counts = {}
-    _log_every = 250
-
-    # Pre-allocate buffers to avoid per-iteration allocations
-    max_batch_sz = num_actors * games_per_actor
-    padded_input = np.empty((max_batch_sz, NUM_INPUT_PLANES, 8, 8), dtype=np.float16)
-    # Fill entire buffer with padding; active region overwritten each iteration
-    padded_input[:] = PADDING_TENSOR_SINGLE
-    if device.type == 'cuda':
-        input_pinned = torch.empty(max_batch_sz, NUM_INPUT_PLANES, 8, 8, dtype=torch.float16, pin_memory=True)
-        policy_staging = torch.empty(max_batch_sz, POLICY_SIZE, dtype=torch.float16, pin_memory=True)
-        value_staging = torch.empty(max_batch_sz, 1, dtype=torch.float32, pin_memory=True)
-    else:
-        input_pinned = None
-        policy_staging = torch.empty(max_batch_sz, POLICY_SIZE, dtype=torch.float16)
-        value_staging = torch.empty(max_batch_sz, 1, dtype=torch.float32)
+        except Empty: continue
 
     while not stop_event.is_set():
-        # Check for model updates (non-blocking)
+        # Check for model updates
         try:
             while True:
                 state_dict = model_update_queue.get_nowait()
                 net.load_state_dict(state_dict)
-        except Empty:
-            pass
+        except Empty: pass
 
-        # Poll for ready actors
-        t_collect_start = time.perf_counter()
-        ready_actors = []
-        while not ready_actors and not stop_event.is_set():
-            for i in range(num_actors):
-                if request_ready_events[i].is_set():
-                    ready_actors.append(i)
-                    request_ready_events[i].clear()
-            if not ready_actors:
-                time.sleep(0.0001)  # 100us spin
-
-        if not ready_actors:
+        # 1. POLL READY ACTORS
+        ready_indices = np.where(status_global == 1)[0]
+        if len(ready_indices) == 0:
+            time.sleep(0)
             continue
 
-        # Quick drain: check for more actors that are already ready (no waiting)
-        ready_set = set(ready_actors)
-        for i in range(num_actors):
-            if i not in ready_set and request_ready_events[i].is_set():
-                ready_actors.append(i)
-                request_ready_events[i].clear()
+        # Dynamic Batching: Wait for more actors (short wait for small models)
+        if len(ready_indices) < (num_actors // 2):
+            t_w = time.perf_counter()
+            while len(ready_indices) < (num_actors // 2) and (time.perf_counter() - t_w < 0.0004):
+                ready_indices = np.where(status_global == 1)[0]
 
-        _total_batch_collect_s += time.perf_counter() - t_collect_start
-
-        # Read features from shared memory directly into pre-allocated padded buffer
-        t_prep_start = time.perf_counter()
-        batch_sizes = []
+        # 2. SELECTIVE GATHER (SHM -> Pinned CPU)
         offset = 0
-        for actor_id in ready_actors:
-            ch = channels[actor_id]
-            bs = int(ch.batch_size_view[0])
-            batch_sizes.append(bs)
-            padded_input[offset:offset + bs] = ch.features_view[:bs]
-            offset += bs
-
+        for aid in ready_indices:
+            src_start = aid * games_per_actor
+            pinned_feats[offset:offset+games_per_actor].copy_(torch.from_numpy(features_global[src_start:src_start+games_per_actor]))
+            offset += games_per_actor
+        
         actual_size = offset
-        _batch_size_counts[actual_size] = _batch_size_counts.get(actual_size, 0) + 1
 
-        # Pad to nearest power of 2 to keep CUDAGraph compilations bounded
-        # (avoids padding to full max_batch_sz=12288 when actual=2048)
-        padded_size = 1 << (actual_size - 1).bit_length() if actual_size > 0 else games_per_actor
-        padded_size = min(padded_size, max_batch_sz)
+        # 3. PIPELINED EXECUTION
+        with torch.cuda.stream(s_comp):
+            # H2D Transfer
+            gpu_feats[:actual_size].copy_(pinned_feats[:actual_size], non_blocking=True)
+            
+            # Compute
+            with torch.inference_mode(), torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=use_amp):
+                p, v = net(gpu_feats[:actual_size], output_policy_in_prob=True)
+            
+            # D2H Transfer
+            pinned_pol[:actual_size].copy_(p.half(), non_blocking=True)
+            pinned_val[:actual_size].copy_(v.float(), non_blocking=True)
 
-        if device.type == 'cuda':
-            tensor_batch = input_pinned[:padded_size].copy_(torch.from_numpy(padded_input[:padded_size]))
-            tensor_batch = tensor_batch.to(device, non_blocking=True, dtype=torch.bfloat16)
-        else:
-            tensor_batch = torch.from_numpy(padded_input[:padded_size].copy()).to(torch.bfloat16)
-        _total_prep_s += time.perf_counter() - t_prep_start
+        # Synchronize before scattering back to SHM
+        torch.cuda.synchronize()
 
-        t_forward_start = time.perf_counter()
-        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-            policy, value = net(tensor_batch, output_policy_in_prob=True)
-        if device.type == 'cuda':
-            torch.cuda.synchronize()
-        _total_forward_s += time.perf_counter() - t_forward_start
-
-        # Write results directly to shared memory
-        # Key: .float() on GPU is ~0.1ms vs ~25ms on CPU for bf16→f32
-        t_post_start = time.perf_counter()
-
-        policy_staging[:actual_size].copy_(policy[:actual_size].half(), non_blocking=True)
-        value_staging[:actual_size].copy_(value[:actual_size].float(), non_blocking=True)
-        t_post_copy_gpu = time.perf_counter()
-
-        if device.type == 'cuda':
-            torch.cuda.synchronize()
-        t_post_sync = time.perf_counter()
-
-        policy_np = policy_staging[:actual_size].numpy()
-        value_np = value_staging[:actual_size].numpy().reshape(-1)
-        t_post_numpy = time.perf_counter()
-
+        # 4. SELECTIVE SCATTER (Pinned CPU -> SHM)
+        res_pol = pinned_pol[:actual_size].numpy()
+        res_val = pinned_val[:actual_size].numpy().reshape(-1)
+        
         offset = 0
-        for idx, actor_id in enumerate(ready_actors):
-            ch = channels[actor_id]
-            bs = batch_sizes[idx]
-            ch.policy_view[:bs] = policy_np[offset:offset + bs]
-            ch.value_view[:bs] = value_np[offset:offset + bs]
-            offset += bs
-            response_ready_events[actor_id].set()
-        t_post_shm = time.perf_counter()
+        for aid in ready_indices:
+            dst_start = aid * games_per_actor
+            policy_global[dst_start:dst_start+games_per_actor] = res_pol[offset:offset+games_per_actor]
+            value_global[dst_start:dst_start+games_per_actor] = res_val[offset:offset+games_per_actor]
+            offset += games_per_actor
+            status_global[aid] = 2 # Signal ResponseReady
 
-        _total_post_s += t_post_shm - t_post_start
-        _total_post_copy_gpu_s  = _total_post_copy_gpu_s  + (t_post_copy_gpu - t_post_start)
-        _total_post_sync_s      = _total_post_sync_s      + (t_post_sync     - t_post_copy_gpu)
-        _total_post_numpy_s     = _total_post_numpy_s     + (t_post_numpy    - t_post_sync)
-        _total_post_shm_s       = _total_post_shm_s       + (t_post_shm      - t_post_numpy)
-
-        _infer_call_count += 1
-        # if _infer_call_count % _log_every == 0:
-        #     n = _infer_call_count
-        #     top_sizes = sorted(_batch_size_counts.items(), key=lambda x: -x[1])[:3]
-        #     print(
-        #         f"[Inference] calls={n}"
-        #         f" | collect={_total_batch_collect_s/n*1000:.2f}ms"
-        #         f" | prep={_total_prep_s/n*1000:.2f}ms"
-        #         f" | forward={_total_forward_s/n*1000:.2f}ms"
-        #         f" | post={_total_post_s/n*1000:.2f}ms"
-        #         f"  (copy_gpu={_total_post_copy_gpu_s/n*1000:.2f}ms"
-        #         f"  sync={_total_post_sync_s/n*1000:.2f}ms"
-        #         f"  numpy={_total_post_numpy_s/n*1000:.2f}ms"
-        #         f"  shm_write={_total_post_shm_s/n*1000:.2f}ms)"
-        #         f" | batch sizes: {top_sizes}"
-        #     )
-
-    for ch in channels:
-        ch.close()
+    shm.close()
     print("[Inference] Shutdown complete.")
+
+    # for ch in channels:
+    #     ch.close()
+    # print("[Inference] Shutdown complete.")
 
 def logging_process(log_queue, stop_event, config):
     print("[Logger] Starting.")
@@ -568,7 +527,7 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
     """Actor process: CPU-only, uses SharedMemoryChannel for zero-copy inference."""
     torch.set_num_threads(1)
 
-    # Limit rayon threads to prevent contention: N actors × 24 default threads = disaster
+    # Limit rayon threads
     num_actors = config["num_actors"]
     rayon_threads = max(2, os.cpu_count() // max(1, num_actors))
     os.environ['RAYON_NUM_THREADS'] = str(rayon_threads)
@@ -582,7 +541,7 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
         c_scale=config.get("c_scale", 1.0)
     )
     
-    nn_evaluator = SharedMemoryChannel(process_id, config["games_per_actor"], shm_name, request_ready, response_ready, stop_event)
+    nn_evaluator = SharedMemoryChannel(process_id, num_actors, config["games_per_actor"], shm_name, stop_event)
 
     num_parallel_games = config["games_per_actor"]
     boards = [ChessBoard() for _ in range(num_parallel_games)]
@@ -716,7 +675,7 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
     net = AlphaZeroNet(num_residual_blocks=config["num_residual_blocks"], num_filters=config["num_filters"]).to(device)
     if device.type == 'cuda':
         print("[Trainer] Compiling model for training...")
-        net = torch.compile(net, mode='max-autotune')
+        net = torch.compile(net, mode='max-autotune-no-cudagraphs')
 
     optimizer = optim.AdamW(net.parameters(), lr=config.get("lr", 2e-4), weight_decay=config.get("weight_decay", 1e-4))
 
@@ -1006,24 +965,13 @@ def run_parallel_training(config):
     model_update_queue = mp.Queue(maxsize=5)
     stop_event = mp.Event()
 
-    # Shared memory for actor<>inference communication (replaces queues)
+    # Global shared memory for actor<>inference communication
+    num_actors = config["num_actors"]
     games_per_actor = config["games_per_actor"]
-    shm_size = SharedMemoryChannel.compute_shm_size(games_per_actor)
-    shm_prefix = f"naz_{os.getpid()}"
+    shm_size = SharedMemoryChannel.compute_shm_size(num_actors, games_per_actor)
+    shm_name = f"naz_global_{os.getpid()}"
+    global_shm = shared_memory.SharedMemory(name=shm_name, create=True, size=shm_size)
 
-    shm_objects = []
-    shm_names = []
-    request_ready_events = []
-    response_ready_events = []
-
-    for i in range(config["num_actors"]):
-        name = f"{shm_prefix}_actor_{i}"
-        shm = shared_memory.SharedMemory(name=name, create=True, size=shm_size)
-        shm_objects.append(shm)
-        shm_names.append(name)
-        request_ready_events.append(mp.Event())
-        response_ready_events.append(mp.Event())
-    
     all_processes = []
     
     trainer_target = profiled_trainer_process if profile else trainer_process
@@ -1033,19 +981,19 @@ def run_parallel_training(config):
     logger.start()
     all_processes.append(logger)
 
-    # Start inference server (owns the GPU for inference)
-    inf_server = mp.Process(target=inference_process, args=(shm_names, request_ready_events, response_ready_events, model_update_queue, stop_event, config))
+    # Start inference server (uses the single global SHM)
+    inf_server = mp.Process(target=inference_process, args=([shm_name], None, None, model_update_queue, stop_event, config))
     inf_server.start()
     all_processes.append(inf_server)
 
-    # Start trainer (owns its own GPU model for training)
+    # Start trainer
     trainer = mp.Process(target=trainer_target, args=(data_queue, log_queue, model_update_queue, stop_event, config))
     trainer.start()
     all_processes.append(trainer)
 
-    # Start CPU-only actors
-    for i in range(config["num_actors"]):
-        actor = mp.Process(target=actor_target, args=(i, shm_names[i], request_ready_events[i], response_ready_events[i], data_queue, log_queue, stop_event, config))
+    # Start CPU-only actors (all use same SHM name but different actor_ids)
+    for i in range(num_actors):
+        actor = mp.Process(target=actor_target, args=(i, shm_name, None, None, data_queue, log_queue, stop_event, config))
         actor.start()
         all_processes.append(actor)
     
@@ -1085,13 +1033,13 @@ def run_parallel_training(config):
     
     print("[Manager] All processes have shut down.")
 
-    # Cleanup shared memory
-    for shm in shm_objects:
-        shm.close()
-        try:
-            shm.unlink()
-        except FileNotFoundError:
-            pass
+    # Cleanup global shared memory
+    global_shm.close()
+    try:
+        global_shm.unlink()
+        print(f"[Manager] Unlinked global SHM {shm_name}")
+    except FileNotFoundError:
+        pass
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AlphaZero Chess Training")

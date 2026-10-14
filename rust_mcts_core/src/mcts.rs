@@ -203,7 +203,6 @@ impl MCTS {
         for &(tree_idx, leaf_idx) in &selections {
             let state = trees[tree_idx][leaf_idx].state.as_ref().unwrap();
             let status = state.get_game_status();
-            // (terminal detection confirmed working — verbose prints removed)
             if status == GameStatus::Ongoing {
                 nn_batch.push((tree_idx, leaf_idx));
             } else {
@@ -222,73 +221,69 @@ impl MCTS {
 
         if !nn_batch.is_empty() {
             let t_prepare_start = std::time::Instant::now();
-            let flat_states = self.prepare_nn_batch(&nn_batch, trees);
+            
+            // Extract the features_view NumPy array from the SharedMemoryChannel
+            let shm_features_view: PyObject = nn_evaluator.getattr(py, "features_view")?;
+            
+            // Fill the SHM buffer directly in parallel
+            {
+                use numpy::PyReadwriteArrayDyn;
+                let mut shm_array: PyReadwriteArrayDyn<half::f16> = shm_features_view.extract(py)?;
+                let shm_slice = shm_array.as_slice_mut()?;
+                
+                // Use rayon to parallelize the feature extraction across the batch
+                shm_slice.par_chunks_mut(NUM_INPUT_PLANES * BOARD_SIZE)
+                    .zip(&nn_batch)
+                    .for_each(|(target, &(tree_idx, leaf_idx))| {
+                        let node = &trees[tree_idx][leaf_idx];
+                        let planes = node.state.as_ref().unwrap().to_feature_planes_f16();
+                        
+                        // Flatten planes into the target slice
+                        for p in 0..NUM_INPUT_PLANES {
+                            for r in 0..8 {
+                                let r_offset = p * BOARD_SIZE + r * 8;
+                                target[r_offset..r_offset + 8].copy_from_slice(&planes[p][r]);
+                            }
+                        }
+                    });
+            }
             t_prepare = t_prepare_start.elapsed();
 
             let t_nn_start = std::time::Instant::now();
-            let (result_obj, values) =
-                self.nnet_predict(py, nn_evaluator, nn_batch.len(), &flat_states)?;
+            // Call the SharedMemoryChannel with the batch size
+            let result_obj = nn_evaluator.call1(py, (nn_batch.len(),))?;
+            
+            // The result is (policy_view, value_view) from SHM
+            let result_tuple: &PyTuple = result_obj.as_ref(py).downcast()?;
+            let policies_array: PyReadonlyArrayDyn<half::f16> = result_tuple.get_item(0)?.extract()?;
+            let values_array: PyReadonlyArrayDyn<f32> = result_tuple.get_item(1)?.extract()?;
+            
+            let policies_slice = policies_array.as_slice()?;
+            let values_slice = values_array.as_slice()?;
             t_nn = t_nn_start.elapsed();
 
             let t_expansion_start = std::time::Instant::now();
-            // Zero-copy: borrow the policy slice directly from the Python array.
-            // result_obj keeps the tuple alive for the duration of this block.
-            {
-                let result_ref = result_obj.as_ref(py);
-                let result_tuple: &PyTuple = result_ref.downcast()?;
-                let policies_array: PyReadonlyArrayDyn<half::f16> =
-                    result_tuple.get_item(0)?.extract()?;
-                let policies_slice: &[half::f16] = policies_array.as_slice()?;
+            
+            let mut expansion_data: Vec<Option<(&[half::f16], f32, usize)>> =
+                vec![None; trees.len()];
+            for (i, (tree_idx, leaf_idx)) in nn_batch.into_iter().enumerate() {
+                let policy_chunk = &policies_slice[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
+                expansion_data[tree_idx] = Some((policy_chunk, values_slice[i], leaf_idx));
+            }
 
-                let mut expansion_data: Vec<Option<(&[half::f16], f32, usize)>> =
-                    vec![None; trees.len()];
-                for (i, (tree_idx, leaf_idx)) in nn_batch.into_iter().enumerate() {
-                    let policy_chunk = &policies_slice[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
-                    expansion_data[tree_idx] = Some((policy_chunk, values[i], leaf_idx));
-                }
-
-                trees.par_iter_mut().zip(expansion_data).try_for_each(
-                    |(tree, data_opt)| -> PyResult<()> {
-                        if let Some((policy, value, leaf_idx)) = data_opt {
-                            self.expansion(tree, leaf_idx, policy, add_dirichlet_noise)?;
-                            self.backpropagation(tree, leaf_idx, value);
-                        }
-                        Ok(())
-                    },
-                )?;
-            } // policies_array, result_tuple, result_ref drop here (after par_iter_mut finishes)
+            trees.par_iter_mut().zip(expansion_data).try_for_each(
+                |(tree, data_opt)| -> PyResult<()> {
+                    if let Some((policy, value, leaf_idx)) = data_opt {
+                        self.expansion(tree, leaf_idx, policy, add_dirichlet_noise)?;
+                        self.backpropagation(tree, leaf_idx, value);
+                    }
+                    Ok(())
+                },
+            )?;
             t_expansion = t_expansion_start.elapsed();
         }
 
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
-        // let count = CALL_COUNT.fetch_add(1, Ordering::Relaxed);
-        // if count % 1000 == 0 {
-        //     println!("[Rust MCTS Profiling] batch_process total: {:.2}ms (selection: {:.2}ms, prepare_nn: {:.2}ms, nnet_predict (python+IPC wait): {:.2}ms, expansion/backprop: {:.2}ms)",
-        //         t_start.elapsed().as_secs_f64() * 1000.0,
-        //         t_selection.as_secs_f64() * 1000.0,
-        //         t_prepare.as_secs_f64() * 1000.0,
-        //         t_nn.as_secs_f64() * 1000.0,
-        //         t_expansion.as_secs_f64() * 1000.0
-        //     );
-        // }
-
         Ok(())
-    }
-
-    /// Flattens feature planes as f16 to avoid conversion cost on the Python side.
-    fn prepare_nn_batch(&self, nn_batch: &[(usize, usize)], trees: &[Vec<Node>]) -> Vec<half::f16> {
-        let total_floats = nn_batch.len() * NUM_INPUT_PLANES * BOARD_SIZE;
-        let mut flat_states = Vec::with_capacity(total_floats);
-        for &(tree_idx, leaf_idx) in nn_batch {
-            let planes = trees[tree_idx][leaf_idx].state.as_ref().unwrap().to_feature_planes_f16();
-            for p in 0..NUM_INPUT_PLANES {
-                for r in 0..8 {
-                    flat_states.extend_from_slice(&planes[p][r]);
-                }
-            }
-        }
-        flat_states
     }
 
     fn selection(&self, tree: &mut Vec<Node>) -> usize {
@@ -497,59 +492,6 @@ impl MCTS {
         } else {
             fallback_v
         }
-    }
-
-    /// Calls the Python nn_evaluator and returns (raw_result, values).
-    /// The raw_result keeps the numpy arrays alive; the caller extracts the policy
-    /// slice directly from it to avoid any allocation or conversion.
-    fn nnet_predict(
-        &self,
-        py: Python,
-        nn_evaluator: &PyObject,
-        batch_size: usize,
-        flat_planes: &[half::f16],
-    ) -> PyResult<(PyObject, Vec<f32>)> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NN_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
-        let nn_idx = NN_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
-        let do_profile = nn_idx % 1000 == 0;
-
-        let t0 = std::time::Instant::now();
-
-        let py_array = flat_planes.to_pyarray(py);
-        let t_to_pyarray = t0.elapsed();
-
-        let reshaped_array = py_array.reshape([batch_size, NUM_INPUT_PLANES, 8, 8])?;
-        let t_reshape = t0.elapsed();
-
-        let result = nn_evaluator.call1(py, (reshaped_array,))?;
-        let t_call = t0.elapsed();
-
-        // Extract only values (batch_size floats — negligible copy).
-        // Policies are left in the Python array; the caller reads them zero-copy.
-        let values = {
-            let result_ref = result.as_ref(py);
-            let result_tuple: &PyTuple = result_ref.downcast()?;
-            let values_array: PyReadonlyArrayDyn<f32> = result_tuple.get_item(1)?.extract()?;
-            values_array.as_slice()?.to_vec()
-            // All borrows of result dropped here so we can move result below.
-        };
-        let t_extract = t0.elapsed();
-
-        if do_profile {
-            // println!(
-            //     "[nnet_predict #{}] total: {:.2}ms  to_pyarray: {:.2}ms  reshape: {:.2}ms  call1(IPC+GPU): {:.2}ms  extract_values: {:.2}ms  batch={}",
-            //     nn_idx,
-            //     t_extract.as_secs_f64() * 1000.0,
-            //     t_to_pyarray.as_secs_f64() * 1000.0,
-            //     (t_reshape - t_to_pyarray).as_secs_f64() * 1000.0,
-            //     (t_call - t_reshape).as_secs_f64() * 1000.0,
-            //     (t_extract - t_call).as_secs_f64() * 1000.0,
-            //     batch_size,
-            // );
-        }
-
-        Ok((result, values))
     }
 
     fn to_reward(&self, status: GameStatus) -> f32 {
