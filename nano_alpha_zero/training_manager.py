@@ -653,6 +653,8 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
         t_search_total += (t1_search - t0_search)
 
         num_random_moves = config.get("opening_random_moves", 0)
+        opening_temp_plies = config.get("opening_temp_plies", 0)
+        opening_temperature = config.get("opening_temperature", 1.0)
         for i in range(num_parallel_games):
             current_board = boards[i]
 
@@ -668,6 +670,14 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
                 # Opening Randomization (First N moves)
                 move_uci = np.random.choice(current_board.get_legal_moves())
                 new_board = current_board.make_move(move_uci)
+            elif use_gumbel and current_board.move_count < opening_temp_plies and len(nz_idx) > 0:
+                # Opening diversity: once the policy is near-certain, Gumbel sampling replays
+                # the same opening. Sample the first plies from the target flattened by a
+                # temperature (target^(1/T)); the stored training target is unchanged.
+                w = nz_val.astype(np.float64) ** (1.0 / opening_temperature)
+                k = np.random.choice(len(w), p=w / w.sum())
+                move_uci = get_move_uci_from_index(current_board, int(nz_idx[k]))
+                new_board = current_board.make_move_index(int(nz_idx[k]))
             elif use_gumbel:
                 # Gumbel noise at the root already provides exploration: play the
                 # sequential-halving winner rather than sampling from the target.
@@ -1190,6 +1200,8 @@ if __name__ == "__main__":
     parser.add_argument("--lr-min", type=float, default=None, help="Final learning rate (default: lr / 25)")
     parser.add_argument("--lr-decay-shape", choices=["cosine", "linear"], default="cosine")
     parser.add_argument("--grad-clip", type=float, default=1.0, help="Gradient clipping norm norm")
+    parser.add_argument("--opening-temp-plies", type=int, default=0, help="Sample the first N plies of each self-play game from the search target flattened by --opening-temperature")
+    parser.add_argument("--opening-temperature", type=float, default=1.0, help="Temperature T for those plies (target^(1/T))")
     parser.add_argument("--opening-random-moves", type=int, default=0, help="Number of random moves at start of game")
     
     # Gumbel MCTS
