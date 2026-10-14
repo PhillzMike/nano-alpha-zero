@@ -104,11 +104,21 @@ Policy index space is 64 × 73 = 4672:
 UCB = Q(s,a) + c_puct * P(a|s) * sqrt(N(s)) / (1 + N(s,a))
 ```
 
-**Gumbel AlphaZero:**
+**Gumbel AlphaZero** (follows mctx `gumbel_muzero_policy`):
+- Root: sequential halving over the top-m actions (`--max-considered`, default 16); at each simulation only actions with the scheduled visit count are eligible, scored by `g_a + log π(a) + σ(q̂_a)`.
+- Interior: deterministic `argmax π'(a) − N(a)/(1 + ΣN)`, with `π' = softmax(log π + σ(q̂))`.
+- `σ(q̂) = (c_visit + max_b N(b)) · c_scale · q̂`. Here q̂ is the completed Q (the mixed value for unvisited actions), min-max rescaled to [0, 1]. Defaults are `c_visit=50`, `c_scale=0.1`.
+- Training target: `softmax(log π + σ(q̂))`, without the Gumbel noise. The move played is the sequential-halving winner (`MCTS.search_with_actions`).
+
+Enabled by default (`--use-gumbel`).
+
+### Tactics sanity check
+
+```bash
+python -m nano_alpha_zero.tactics_check --oracle                          # search only: must pass 13/13 at 2000 sims
+python -m nano_alpha_zero.tactics_check --checkpoint checkpoints/<run>/model_XXXXXX.pt
 ```
-score = log π(a|s) + g_a + σ(N) * Q_completed(a|s)
-```
-Uses `--c-visit` and `--c-scale` parameters. Enabled by default (`--use-gumbel`).
+Run this after any MCTS change and before long training runs.
 
 ### Value Targets
 

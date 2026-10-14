@@ -15,7 +15,7 @@ if parent_dir not in sys.path:
     sys.path.append(parent_dir)
 # --- End path modification ---
 
-from nano_alpha_zero.neural_network import AlphaZeroNet
+from nano_alpha_zero.neural_network import AlphaZeroNet, NUM_INPUT_PLANES
 from rust_mcts_core_py import MCTS, ChessBoard, GameStatus, POLICY_SIZE, get_move_uci_from_index
 
 # --- GUI Constants ---
@@ -51,7 +51,7 @@ AI_AGENT_CONFIGS = {
             "dirichlet_alpha": 0.3,
             "use_gumbel": False,
             "c_visit": 50.0,
-            "c_scale": 1.0,
+            "c_scale": 0.1,
         },
         "display_name": "Prod d6f64 v1 (step 2200000, 800 sims)"
     },
@@ -66,7 +66,7 @@ AI_AGENT_CONFIGS = {
             "dirichlet_alpha": 0.3,
             "use_gumbel": False,
             "c_visit": 50.0,
-            "c_scale": 1.0,
+            "c_scale": 0.1,
         },
         "display_name": "Prod d6f64 v1 (step 1400000, 800 sims)"
     },
@@ -81,7 +81,7 @@ AI_AGENT_CONFIGS = {
             "dirichlet_alpha": 0.3,
             "use_gumbel": True,
             "c_visit": 50.0,
-            "c_scale": 1.0,
+            "c_scale": 0.1,
         },
         "display_name": "Prod d6f64 (step 936850, 800 sims)"
     },
@@ -96,7 +96,7 @@ AI_AGENT_CONFIGS = {
             "dirichlet_alpha": 0.3,
             "use_gumbel": True,
             "c_visit": 50.0,
-            "c_scale": 1.0,
+            "c_scale": 0.1,
         },
         "display_name": "Prod d6f64 (step 936850, 50000 sims)"
     },
@@ -211,7 +211,9 @@ class AIPlayer:
         print(f"\n{self.name} is thinking...")
 
         # MCTS search to get the final, improved policy
-        policy = self.mcts.search([board], self.mcts_simulations, self.nn_evaluator)[0]
+        policies, actions = self.mcts.search_with_actions([board], self.mcts_simulations, self.nn_evaluator)
+        policy = policies[0]
+        search_move = get_move_uci_from_index(board, int(actions[0]))
         
         # Get the raw NN output for inspection
         arr = np.array([board.to_feature_planes()], dtype=np.float32)
@@ -276,13 +278,9 @@ class AIPlayer:
         # Determine the final move based on the MCTS policy
         move_uci = None
         if temp == 0:
-            # Greedily choose the best move from the MCTS policy
-            sorted_indices = np.argsort(policy)[::-1]
-            for move_idx in sorted_indices:
-                move = get_move_uci_from_index(board, int(move_idx))
-                if move in legal_moves:
-                    move_uci = move
-                    break
+            # The move chosen by the search (sequential-halving winner for Gumbel,
+            # most visited for PUCT).
+            move_uci = search_move
         else:
             # Sample from the MCTS policy for exploration
             valid_indices = [i for i, _ in mcts_move_probs]
@@ -299,12 +297,17 @@ class AIPlayer:
         return move_uci
 
 class NNEvaluator:
-    def __init__(self, model, device):
+    """Evaluator for the Rust MCTS, which writes features into `features_view` and
+    calls with the batch size. Can also be called directly with a feature array."""
+    def __init__(self, model, device, capacity=1):
         self.model = model
         self.device = device
         self.use_amp_inference = (device.type == 'cuda' and torch.cuda.is_bf16_supported())
+        self.features_view = np.zeros((capacity, NUM_INPUT_PLANES, 8, 8), dtype=np.float16)
 
     def __call__(self, board_features_batch):
+        if isinstance(board_features_batch, (int, np.integer)):
+            board_features_batch = self.features_view[:board_features_batch].astype(np.float32)
         tensor_batch = torch.from_numpy(board_features_batch).to(self.device)
         with torch.no_grad(), torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_amp_inference):
             policy_logits, value = self.model(tensor_batch)

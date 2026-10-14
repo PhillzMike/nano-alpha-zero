@@ -40,7 +40,7 @@ def print_config(config):
     print(f"🎮 Games per Actor: {config['games_per_actor']} | Simulations: {config['mcts_simulations']}")
     print(f"⚙️  Optim: Ratio={config.get('train_ratio', 1.0):.2f} | Warmup={config.get('warmup_steps', 1000)} | DrawPen={config.get('draw_penalty', 0.0):.2f}")
     if config.get("use_gumbel", True):
-        print(f"🎲 MCTS: Gumbel AlphaZero (c_visit={config.get('c_visit', 50.0)}, c_scale={config.get('c_scale', 1.0)})")
+        print(f"🎲 MCTS: Gumbel AlphaZero (c_visit={config.get('c_visit', 50.0)}, c_scale={config.get('c_scale', 0.1)}, m={config.get('max_num_considered_actions', 16)})")
     else:
         print(f"🎲 MCTS: Standard AlphaZero (c_puct={config.get('c_puct', 4.0)})")
     if config.get("opening_random_moves", 0) > 0:
@@ -77,7 +77,8 @@ DEFAULT_CONFIG = {
     # Gumbel MCTS Params
     "use_gumbel": True,
     "c_visit": 50.0,
-    "c_scale": 1.0,
+    "c_scale": 0.1,
+    "max_num_considered_actions": 16,
 }
 
 PADDING_FEN = "8/k7/8/K7/8/8/8/8 w - - 0 1"
@@ -538,8 +539,10 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
         dirichlet_alpha=config.get("dirichlet_alpha", 0.3),
         use_gumbel=config.get("use_gumbel", False),
         c_visit=config.get("c_visit", 50.0),
-        c_scale=config.get("c_scale", 1.0)
+        c_scale=config.get("c_scale", 0.1),
+        max_num_considered_actions=config.get("max_num_considered_actions", 16),
     )
+    use_gumbel = config.get("use_gumbel", False)
     
     nn_evaluator = SharedMemoryChannel(process_id, num_actors, config["games_per_actor"], shm_name, stop_event)
 
@@ -561,7 +564,7 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
         batch_to_search = boards
         t0_search = time.perf_counter()
         try:
-            policies = mcts.search(batch_to_search, config["mcts_simulations"], nn_evaluator)
+            policies, search_actions = mcts.search_with_actions(batch_to_search, config["mcts_simulations"], nn_evaluator)
             mcts_search_calls += 1
         except Exception as e:
             if stop_event.is_set():
@@ -589,6 +592,10 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
             if num_random_moves > 0 and current_board.move_count < num_random_moves:
                 legal_moves = current_board.get_legal_moves()
                 move_uci = np.random.choice(legal_moves)
+            elif use_gumbel:
+                # Gumbel noise at the root already provides exploration: play the
+                # sequential-halving winner rather than sampling from the target.
+                move_uci = get_move_uci_from_index(current_board, int(search_actions[i]))
             else:
                 move_uci = select_move(policy, current_board, config)
 
@@ -1075,7 +1082,10 @@ if __name__ == "__main__":
     parser.add_argument("--dirichlet-epsilon", type=float, default=0.25, help="Dirichlet noise weight")
     parser.add_argument("--dirichlet-alpha", type=float, default=0.3, help="Dirichlet noise alpha")
     parser.add_argument("--c-visit", type=float, default=50.0, help="Gumbel c_visit parameter")
-    parser.add_argument("--c-scale", type=float, default=1.0, help="Gumbel c_scale parameter")
+    parser.add_argument("--c-scale", type=float, default=0.1, help="Gumbel c_scale parameter (mctx default 0.1)")
+    parser.add_argument("--max-considered", type=int, dest="max_num_considered_actions", default=16, help="Gumbel root actions considered by sequential halving")
+    parser.add_argument("--mcts-simulations", type=int, default=16, help="MCTS simulations per move")
+    parser.add_argument("--replay-buffer-size", type=int, default=200000, help="Replay buffer capacity (positions)")
 
     # Network Architecture
     parser.add_argument("--num-res-blocks", type=int, dest="num_residual_blocks", default=10, help="Number of residual blocks")
