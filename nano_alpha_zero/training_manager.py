@@ -14,7 +14,7 @@ import os
 import pickle
 import logging
 import threading
-from queue import Empty
+from queue import Empty, Full
 from multiprocessing import shared_memory
 
 import cProfile
@@ -482,7 +482,8 @@ def logging_process(log_queue, stop_event, config):
             }
             print("[Throughput] " + "  ".join(f"{k.split('/')[1]}={v:.3f}" for k, v in stats.items()), flush=True)
             if wandb_run and last_train_step is not None:
-                wandb_run.log(stats, step=last_train_step)
+                if last_train_step >= wandb_run.step:
+                    wandb_run.log(stats, step=last_train_step)
             tp_t0, tp_moves, tp_search_s, tp_loop_s, tp_wait_s = now, 0, 0.0, 0.0, 0.0
             tp_step0 = last_train_step
             tp_ingest0 = last_ingested
@@ -552,7 +553,8 @@ def logging_process(log_queue, stop_event, config):
                     log_dict[f"opening/black_{move}"] = count
                 
                 if wandb_run:
-                    wandb_run.log(log_dict, step=step)
+                    if step > wandb_run.step or wandb_run.step == 0:
+                        wandb_run.log(log_dict, step=step)
                 else:
                     if "game/checkmate_avg_length" in log_dict:
                         print(f"[Logger Checkpoints] Step {step} | Checkmate stats: avg={log_dict['game/checkmate_avg_length']:.2f}, std={log_dict['game/checkmate_std_length']:.2f}")
@@ -939,7 +941,8 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
                         
                     # print(f"step {step:06d} | loss: {total_loss.item():.4f} | policy_loss: {policy_loss.item():.4f} | value_loss: {value_loss.item():.4f} | entropy: {entropy.item():.2f} | samples/sec: {samples_per_sec:.2f}")
                     
-                    log_queue.put({
+                    # Never let the trainer wait on logging: drop this step's stats if the queue is full
+                    msg = {
                         'type': 'train_stats',
                         'step': step,
                         'data': {
@@ -957,7 +960,11 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
                             "stats/samples_per_sec": samples_per_sec,
                             "stats/total_training_time": total_training_time,
                         }
-                    })
+                    }
+                    try:
+                        log_queue.put_nowait(msg)
+                    except Full:
+                        pass
 
                 if step > 0 and step % config["model_save_interval"] == 0 and not config.get("profile", False):
                     metadata = {
