@@ -10,7 +10,7 @@ def setup_default_logging():
 setup_default_logging()
 logger = logging.getLogger(__name__)
 
-MILESTONE_INTERVAL = 200_000  # keep every checkpoint whose step is a multiple of this
+MILESTONE_INTERVAL = 20_000  # keep every checkpoint whose step is a multiple of this (for strength-over-time evals)
 
 def cleanup_old_files(checkpoint_dir, max_keep=5, max_replay_keep=1):
     """
