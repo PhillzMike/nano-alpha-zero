@@ -477,6 +477,31 @@ impl PyChessBoard {
         MoveGen::new_legal(&self.board).collect()
     }
 
+    /// Same result as `get_game_status`, given whether the side to move has any
+    /// legal moves (lets the search reuse a move list it already generated).
+    pub fn game_status_with_legal_moves(&self, has_legal_moves: bool) -> GameStatus {
+        if self.move_count >= MAX_MOVES {
+            return GameStatus::DrawMaxMoves;
+        }
+        if self.halfmove_clock >= 100 {
+            return GameStatus::DrawFiftyMoveRule;
+        }
+        if self.is_threefold_repetition() {
+            return GameStatus::DrawThreefoldRepetition;
+        }
+        if !has_legal_moves {
+            return if self.board.checkers().popcnt() > 0 {
+                GameStatus::Checkmate
+            } else {
+                GameStatus::Stalemate
+            };
+        }
+        if is_insufficient_material_simple(&self.board) {
+            return GameStatus::DrawInsufficientMaterial;
+        }
+        GameStatus::Ongoing
+    }
+
     pub fn make_chess_move(&self, move_obj: ChessMove) -> Self {
         let piece = self.board.piece_on(move_obj.get_source());
         let is_pawn_move = piece == Some(Piece::Pawn);

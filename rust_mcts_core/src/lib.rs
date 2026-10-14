@@ -94,6 +94,7 @@ fn rust_mcts_core_py(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(batched_select_move, m)?)?;
 
     m.add("POLICY_SIZE", POLICY_SIZE)?;
+    m.add("MAX_LEGAL_MOVES", crate::mcts::MAX_LEGAL_MOVES)?;
 
     #[cfg(debug_assertions)]
     m.add("IS_DEBUG_BUILD", true)?;

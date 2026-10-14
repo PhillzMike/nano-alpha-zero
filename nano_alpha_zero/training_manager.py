@@ -23,7 +23,7 @@ import io
 
 from .neural_network import AlphaZeroNet, NUM_INPUT_PLANES
 from .checkpoint_manager import save_checkpoint, load_checkpoint, find_latest_step
-from rust_mcts_core_py import MCTS, ChessBoard, GameStatus, Player, POLICY_SIZE, get_move_uci_from_index, IS_DEBUG_BUILD
+from rust_mcts_core_py import MCTS, ChessBoard, GameStatus, Player, POLICY_SIZE, MAX_LEGAL_MOVES, get_move_uci_from_index, IS_DEBUG_BUILD
 
 def print_banner():
     banner = """
@@ -149,10 +149,12 @@ class SharedMemoryChannel:
         # Data regions
         total_games = num_actors * games_per_actor
         feat_bytes = total_games * NUM_INPUT_PLANES * 8 * 8 * 2 # float16
-        pol_bytes = total_games * POLICY_SIZE * 2 # float16
+        # Policies are compact: probabilities at each position's legal-move indices only
+        pol_bytes = total_games * MAX_LEGAL_MOVES * 2 # float16
         val_bytes = total_games * 4 # float32
-        
-        return header_size + feat_bytes + pol_bytes + val_bytes
+        idx_bytes = total_games * MAX_LEGAL_MOVES * 2 # int16 policy indices of the legal moves
+
+        return header_size + feat_bytes + pol_bytes + val_bytes + idx_bytes
 
     @staticmethod
     def compute_offsets(actor_id, num_actors, games_per_actor):
@@ -163,19 +165,22 @@ class SharedMemoryChannel:
         bs_base = num_actors * 4
         feat_base = (num_actors * 8)
         pol_base = feat_base + (total_games * NUM_INPUT_PLANES * 8 * 8 * 2)
-        val_base = pol_base + (total_games * POLICY_SIZE * 2)
+        val_base = pol_base + (total_games * MAX_LEGAL_MOVES * 2)
+        idx_base = val_base + (total_games * 4)
         
         gpa = games_per_actor
         return {
             'status': status_base + (actor_id * 4),
             'batch_size': bs_base + (actor_id * 4),
             'features': feat_base + (actor_id * gpa * NUM_INPUT_PLANES * 8 * 8 * 2),
-            'policy': pol_base + (actor_id * gpa * POLICY_SIZE * 2),
+            'policy': pol_base + (actor_id * gpa * MAX_LEGAL_MOVES * 2),
             'value': val_base + (actor_id * gpa * 4),
+            'legal_index': idx_base + (actor_id * gpa * MAX_LEGAL_MOVES * 2),
             # Global views for inference server
             'global_features': feat_base,
             'global_policy': pol_base,
             'global_value': val_base,
+            'global_legal_index': idx_base,
             'global_status': status_base,
             'global_bs': bs_base,
         }
@@ -197,8 +202,14 @@ class SharedMemoryChannel:
             dtype=np.float16, buffer=self.shm.buf, offset=offsets['features']
         )
         self.policy_view = np.ndarray(
-            (games_per_actor, POLICY_SIZE),
+            (games_per_actor, MAX_LEGAL_MOVES),
             dtype=np.float16, buffer=self.shm.buf, offset=offsets['policy']
+        )
+        # The Rust search writes each position's legal-move policy indices here; its
+        # presence switches the search to compact policies (see mcts.rs batch_process).
+        self.legal_index_view = np.ndarray(
+            (games_per_actor, MAX_LEGAL_MOVES),
+            dtype=np.int16, buffer=self.shm.buf, offset=offsets['legal_index']
         )
         self.value_view = np.ndarray(
             (games_per_actor,),
@@ -235,36 +246,6 @@ class SharedMemoryChannel:
         self.shm.close()
 
 def inference_process(shm_names, request_ready_events, response_ready_events, model_update_queue, stop_event, config):
-    """Ultra-fast inference server using one contiguous SHM block for all actors."""
-    print("[Inference] Starting (Global Contiguous SHM mode).")
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    net = AlphaZeroNet(num_residual_blocks=config["num_residual_blocks"], num_filters=config["num_filters"]).to(device)
-    if device.type == 'cuda':
-        print("[Inference] Compiling model...")
-        net = torch.compile(net, mode='max-autotune-no-cudagraphs')
-    net.eval()
-    use_amp = (device.type == 'cuda' and torch.cuda.is_bf16_supported())
-
-    num_actors = config["num_actors"]
-    games_per_actor = config["games_per_actor"]
-    total_games = num_actors * games_per_actor
-
-    # Open the global shared memory block
-    shm = shared_memory.SharedMemory(name=shm_names[0], create=False)
-    offsets = SharedMemoryChannel.compute_offsets(0, num_actors, games_per_actor)
-
-    # Global views for the server
-    status_global = np.ndarray((num_actors,), dtype=np.int32, buffer=shm.buf, offset=offsets['global_status'])
-    features_global = np.ndarray((total_games, NUM_INPUT_PLANES, 8, 8), dtype=np.float16, buffer=shm.buf, offset=offsets['global_features'])
-    policy_global = np.ndarray((total_games, POLICY_SIZE), dtype=np.float16, buffer=shm.buf, offset=offsets['global_policy'])
-    value_global = np.ndarray((total_games,), dtype=np.float32, buffer=shm.buf, offset=offsets['global_value'])
-
-    # Pre-allocate pinned memory for one-shot transfer
-    input_pinned = torch.empty(total_games, NUM_INPUT_PLANES, 8, 8, dtype=torch.float16, pin_memory=True)
-    policy_staging = torch.empty(total_games, POLICY_SIZE, dtype=torch.float16, pin_memory=True)
-    value_staging = torch.empty(total_games, 1, dtype=torch.float32, pin_memory=True)
-
-def inference_process(shm_names, request_ready_events, response_ready_events, model_update_queue, stop_event, config):
     """Pipelined inference server with Selective Batching and CUDA Streams."""
     print("[Inference] Starting (Pipelined Selective Mode).")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -283,16 +264,19 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
     
     status_global = np.ndarray((num_actors,), dtype=np.int32, buffer=shm.buf, offset=offsets['global_status'])
     features_global = np.ndarray((total_games, NUM_INPUT_PLANES, 8, 8), dtype=np.float16, buffer=shm.buf, offset=offsets['global_features'])
-    policy_global = np.ndarray((total_games, POLICY_SIZE), dtype=np.float16, buffer=shm.buf, offset=offsets['global_policy'])
+    policy_global = np.ndarray((total_games, MAX_LEGAL_MOVES), dtype=np.float16, buffer=shm.buf, offset=offsets['global_policy'])
     value_global = np.ndarray((total_games,), dtype=np.float32, buffer=shm.buf, offset=offsets['global_value'])
+    legal_index_global = np.ndarray((total_games, MAX_LEGAL_MOVES), dtype=np.int16, buffer=shm.buf, offset=offsets['global_legal_index'])
 
     # Pinned memory for fast Selective Copy
     pinned_feats = torch.empty(total_games, NUM_INPUT_PLANES, 8, 8, dtype=torch.float16, pin_memory=True)
-    pinned_pol = torch.empty(total_games, POLICY_SIZE, dtype=torch.float16, pin_memory=True)
+    pinned_idx = torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.int16, pin_memory=True)
+    pinned_pol = torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.float16, pin_memory=True)
     pinned_val = torch.empty(total_games, 1, dtype=torch.float32, pin_memory=True)
     
     # GPU buffers for overlap
     gpu_feats = torch.empty(total_games, NUM_INPUT_PLANES, 8, 8, dtype=torch.bfloat16, device=device)
+    gpu_idx = torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.int16, device=device)
     
     # Streams for overlapping H2D, Compute, D2H
     s_comp = torch.cuda.Stream()
@@ -330,6 +314,7 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
         for aid in ready_indices:
             src_start = aid * games_per_actor
             pinned_feats[offset:offset+games_per_actor].copy_(torch.from_numpy(features_global[src_start:src_start+games_per_actor]))
+            pinned_idx[offset:offset+games_per_actor].copy_(torch.from_numpy(legal_index_global[src_start:src_start+games_per_actor]))
             offset += games_per_actor
         
         actual_size = offset
@@ -338,12 +323,14 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
         with torch.cuda.stream(s_comp):
             # H2D Transfer
             gpu_feats[:actual_size].copy_(pinned_feats[:actual_size], non_blocking=True)
+            gpu_idx[:actual_size].copy_(pinned_idx[:actual_size], non_blocking=True)
             
             # Compute
             with torch.inference_mode(), torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=use_amp):
                 p, v = net(gpu_feats[:actual_size], output_policy_in_prob=True)
             
-            # D2H Transfer
+            # D2H Transfer: only the probabilities at each position's legal moves
+            p = torch.gather(p, 1, gpu_idx[:actual_size].long())
             pinned_pol[:actual_size].copy_(p.half(), non_blocking=True)
             pinned_val[:actual_size].copy_(v.float(), non_blocking=True)
 

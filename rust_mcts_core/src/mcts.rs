@@ -11,6 +11,8 @@ use std::ops::Deref;
 
 // Floor applied to priors before taking logs (f16 policies can underflow to 0).
 const MIN_PRIOR: f32 = 1e-8;
+// Most legal moves in any chess position is 218.
+pub const MAX_LEGAL_MOVES: usize = 256;
 
 pub struct Node {
     // Board state is lazily initialised: None for all nodes except the root
@@ -233,30 +235,40 @@ impl MCTS {
             })
             .collect();
 
-        let mut nn_batch: Vec<(usize, usize)> = Vec::new();
-        let mut terminal_nodes: Vec<(usize, usize)> = Vec::new();
+        // Generate each leaf's legal moves once; they decide the game status, give the
+        // policy indices to evaluate, and become the children on expansion.
+        let leaves: Vec<(usize, usize, Vec<ChessMove>, GameStatus)> = {
+            let trees_ref = &*trees;
+            selections
+                .par_iter()
+                .map(|&(tree_idx, leaf_idx)| {
+                    let state = trees_ref[tree_idx][leaf_idx].state.as_ref().unwrap();
+                    let legal = state.get_legal_moves_chess_move();
+                    let status = state.game_status_with_legal_moves(!legal.is_empty());
+                    (tree_idx, leaf_idx, legal, status)
+                })
+                .collect()
+        };
 
-        for &(tree_idx, leaf_idx) in &selections {
-            let state = trees[tree_idx][leaf_idx].state.as_ref().unwrap();
-            let status = state.get_game_status();
+        let mut nn_batch: Vec<(usize, usize, Vec<ChessMove>)> = Vec::new();
+        for (tree_idx, leaf_idx, legal, status) in leaves {
             if status == GameStatus::Ongoing {
-                nn_batch.push((tree_idx, leaf_idx));
+                nn_batch.push((tree_idx, leaf_idx, legal));
             } else {
-                terminal_nodes.push((tree_idx, leaf_idx));
+                let reward = self.to_reward(status);
+                trees[tree_idx][leaf_idx].raw_value = reward;
+                self.backpropagation(&mut trees[tree_idx], leaf_idx, reward);
             }
-        }
-
-        for (tree_idx, leaf_idx) in terminal_nodes {
-            let reward = self.to_reward(trees[tree_idx][leaf_idx].state.as_ref().unwrap().get_game_status());
-            trees[tree_idx][leaf_idx].raw_value = reward;
-            self.backpropagation(&mut trees[tree_idx], leaf_idx, reward);
         }
 
         if !nn_batch.is_empty() {
             // Extract the features_view NumPy array from the SharedMemoryChannel
             let shm_features_view: PyObject = nn_evaluator.getattr(py, "features_view")?;
+            // Compact mode: the evaluator returns probabilities only at the policy indices
+            // we write here, in legal-move order, instead of the full POLICY_SIZE vector.
+            let legal_index_view: Option<PyObject> = nn_evaluator.getattr(py, "legal_index_view").ok();
 
-            // Fill the SHM buffer directly in parallel
+            // Fill the SHM buffers directly in parallel
             {
                 use numpy::PyReadwriteArrayDyn;
                 let mut shm_array: PyReadwriteArrayDyn<half::f16> = shm_features_view.extract(py)?;
@@ -265,8 +277,8 @@ impl MCTS {
                 // Use rayon to parallelize the feature extraction across the batch
                 shm_slice.par_chunks_mut(NUM_INPUT_PLANES * BOARD_SIZE)
                     .zip(&nn_batch)
-                    .for_each(|(target, &(tree_idx, leaf_idx))| {
-                        let node = &trees[tree_idx][leaf_idx];
+                    .for_each(|(target, (tree_idx, leaf_idx, _))| {
+                        let node = &trees[*tree_idx][*leaf_idx];
                         let planes = node.state.as_ref().unwrap().to_feature_planes_f16();
 
                         // Flatten planes into the target slice
@@ -277,6 +289,20 @@ impl MCTS {
                             }
                         }
                     });
+
+                if let Some(view) = &legal_index_view {
+                    let mut idx_array: PyReadwriteArrayDyn<i16> = view.extract(py)?;
+                    let idx_slice = idx_array.as_slice_mut()?;
+                    idx_slice.par_chunks_mut(MAX_LEGAL_MOVES)
+                        .zip(&nn_batch)
+                        .for_each(|(target, (tree_idx, leaf_idx, legal))| {
+                            let player = trees[*tree_idx][*leaf_idx].player;
+                            for (j, mv) in legal.iter().enumerate() {
+                                target[j] = move_to_index(mv, player) as i16;
+                            }
+                            target[legal.len()..].fill(0);
+                        });
+                }
             }
 
             // Call the SharedMemoryChannel with the batch size
@@ -289,18 +315,26 @@ impl MCTS {
 
             let policies_slice = policies_array.as_slice()?;
             let values_slice = values_array.as_slice()?;
+            let compact = legal_index_view.is_some();
+            let stride = if compact { MAX_LEGAL_MOVES } else { POLICY_SIZE };
 
-            let mut expansion_data: Vec<Option<(&[half::f16], f32, usize)>> =
-                vec![None; trees.len()];
-            for (i, (tree_idx, leaf_idx)) in nn_batch.into_iter().enumerate() {
-                let policy_chunk = &policies_slice[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
-                expansion_data[tree_idx] = Some((policy_chunk, values_slice[i], leaf_idx));
+            let mut expansion_data: Vec<Option<(&[half::f16], f32, usize, Vec<ChessMove>)>> =
+                (0..trees.len()).map(|_| None).collect();
+            for (i, (tree_idx, leaf_idx, legal)) in nn_batch.into_iter().enumerate() {
+                let policy_chunk = &policies_slice[i * stride..(i + 1) * stride];
+                expansion_data[tree_idx] = Some((policy_chunk, values_slice[i], leaf_idx, legal));
             }
 
             trees.par_iter_mut().zip(expansion_data).try_for_each(
                 |(tree, data_opt)| -> PyResult<()> {
-                    if let Some((policy, value, leaf_idx)) = data_opt {
-                        self.expansion(tree, leaf_idx, policy, is_root_expansion)?;
+                    if let Some((policy, value, leaf_idx, legal)) = data_opt {
+                        let player = tree[leaf_idx].player;
+                        let probs: Vec<f32> = if compact {
+                            policy[..legal.len()].iter().map(|p| p.to_f32()).collect()
+                        } else {
+                            legal.iter().map(|mv| policy[move_to_index(mv, player)].to_f32()).collect()
+                        };
+                        self.expansion(tree, leaf_idx, legal, probs, is_root_expansion)?;
                         tree[leaf_idx].raw_value = value;
                         self.backpropagation(tree, leaf_idx, value);
                     }
@@ -349,19 +383,11 @@ impl MCTS {
         &self,
         tree: &mut Vec<Node>,
         leaf_idx: usize,
-        policy: &[half::f16],
+        legal_moves: Vec<ChessMove>,
+        mut legal_move_probs: Vec<f32>,
         add_dirichlet_noise: bool,
     ) -> PyResult<()> {
-        let legal_moves = tree[leaf_idx].state.as_ref().unwrap().get_legal_moves_chess_move();
-
-        let mut legal_move_probs = Vec::with_capacity(legal_moves.len());
-        let mut sum_legal_probs = 0.0;
-        for mv in &legal_moves {
-            let move_idx = move_to_index(mv, tree[leaf_idx].player);
-            let prob = policy[move_idx].to_f32();
-            legal_move_probs.push(prob);
-            sum_legal_probs += prob;
-        }
+        let sum_legal_probs: f32 = legal_move_probs.iter().sum();
         if sum_legal_probs > 0.0 {
             for p in &mut legal_move_probs {
                 *p /= sum_legal_probs;
