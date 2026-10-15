@@ -21,7 +21,7 @@ import cProfile
 import pstats
 import io
 
-from .neural_network import AlphaZeroNet, NUM_INPUT_PLANES, BITBOARD_WORDS, expand_bitboards
+from .neural_network import AlphaZeroNet, build_net, NUM_INPUT_PLANES, BITBOARD_WORDS, expand_bitboards
 from .checkpoint_manager import save_checkpoint, load_checkpoint, find_latest_step
 from rust_mcts_core_py import MCTS, ChessBoard, GameStatus, Player, POLICY_SIZE, MAX_LEGAL_MOVES, get_move_uci_from_index, IS_DEBUG_BUILD
 
@@ -258,7 +258,7 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
     # spin between them and take cores from the actors' tree search.
     torch.set_num_threads(config.get("inference_cpu_threads", 2))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    net = AlphaZeroNet(num_residual_blocks=config["num_residual_blocks"], num_filters=config["num_filters"]).to(device)
+    net = build_net(config).to(device)
     if device.type == 'cuda':
         net = torch.compile(net, mode='max-autotune', fullgraph=True)
     net.eval()
@@ -462,6 +462,7 @@ def logging_process(log_queue, stop_event, config):
     THROUGHPUT_EVERY_S = 30.0
     tp_t0 = time.time()
     tp_moves = 0
+    tp_first_t = tp_last_t = None    # report timestamps bounding this window's moves
     tp_search_s = tp_loop_s = tp_wait_s = 0.0
     tp_step0 = last_train_step = None
     tp_ingest0 = last_ingested = None
@@ -472,7 +473,9 @@ def logging_process(log_queue, stop_event, config):
             dt = now - tp_t0
             busy = tp_search_s + tp_loop_s
             stats = {
-                "throughput/selfplay_moves_per_sec": tp_moves / dt,
+                # moves over the time the reports span, not the window length, so a window
+                # boundary falling between reports does not over- or under-count
+                "throughput/selfplay_moves_per_sec": tp_moves / (tp_last_t - tp_first_t) if tp_first_t and tp_last_t > tp_first_t else 0.0,
                 "throughput/train_steps_per_sec": (last_train_step - tp_step0) / dt if tp_step0 is not None else 0.0,
                 "throughput/trainer_intake_per_sec": (last_ingested - tp_ingest0) / dt if tp_ingest0 is not None else 0.0,
                 # fractions of actor wall time
@@ -485,12 +488,17 @@ def logging_process(log_queue, stop_event, config):
                 if last_train_step >= wandb_run.step:
                     wandb_run.log(stats, step=last_train_step)
             tp_t0, tp_moves, tp_search_s, tp_loop_s, tp_wait_s = now, 0, 0.0, 0.0, 0.0
+            tp_first_t = tp_last_t      # the next window's moves are those reported after this point
             tp_step0 = last_train_step
             tp_ingest0 = last_ingested
         try:
             msg = log_queue.get(timeout=1.0)
             if msg['type'] == 'actor_progress':
-                tp_moves += msg['moves']
+                if tp_first_t is None:          # first report ever: it only opens the interval
+                    tp_first_t = tp_last_t = msg['t']
+                else:
+                    tp_moves += msg['moves']
+                    tp_last_t = msg['t']
                 tp_search_s += msg['search_s']
                 tp_loop_s += msg['loop_s']
                 tp_wait_s += msg['nn_wait_s']
@@ -636,14 +644,15 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
         try:
             target_idx, target_val, target_offsets, search_actions = mcts.search_sparse(batch_to_search, config["mcts_simulations"], nn_evaluator)
             mcts_search_calls += 1
-            if mcts_search_calls % 10 == 0:
-                # Where this actor's time went since the last report (for throughput logging)
-                log_queue.put({
-                    'type': 'actor_progress',
-                    'moves': 10 * num_parallel_games,
-                    'search_s': t_search_total, 'loop_s': t_move_total, 'nn_wait_s': nn_evaluator._wait_s,
-                })
-                t_search_total = t_move_total = nn_evaluator._wait_s = 0.0
+            # Where this actor's time went since the last report (for throughput logging).
+            # Reported every search: the actors move in lockstep, so coarser reports arrive
+            # in bursts that quantise the logger's 30 s rate windows.
+            log_queue.put({
+                'type': 'actor_progress',
+                'moves': num_parallel_games, 't': time.time(),
+                'search_s': t_search_total, 'loop_s': t_move_total, 'nn_wait_s': nn_evaluator._wait_s,
+            })
+            t_search_total = t_move_total = nn_evaluator._wait_s = 0.0
         except Exception as e:
             if stop_event.is_set():
                 break
@@ -785,7 +794,7 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
         if torch.cuda.is_bf16_supported():
             use_amp = True
 
-    net = AlphaZeroNet(num_residual_blocks=config["num_residual_blocks"], num_filters=config["num_filters"]).to(device)
+    net = build_net(config).to(device)
     if device.type == 'cuda':
         print("[Trainer] Compiling model for training...")
         net = torch.compile(net, mode='max-autotune-no-cudagraphs')
@@ -1227,6 +1236,14 @@ if __name__ == "__main__":
     # Network Architecture
     parser.add_argument("--num-res-blocks", type=int, dest="num_residual_blocks", default=10, help="Number of residual blocks")
     parser.add_argument("--num-filters", type=int, default=256, help="Number of filters in conv layers")
+    parser.add_argument("--arch", choices=["resnet", "transformer"], default="resnet")
+    parser.add_argument("--se", action="store_true", help="Squeeze-excitation in every residual block")
+    parser.add_argument("--policy-head", choices=["fc", "conv"], default="fc", help="fc: 1x1 conv + linear; conv: AlphaZero 73 planes per square")
+    parser.add_argument("--policy-channels", type=int, default=2, help="Channels before the fc policy layer")
+    parser.add_argument("--value-channels", type=int, default=1, help="Channels before the value fc layers")
+    parser.add_argument("--tf-layers", type=int, default=8, help="Transformer layers (--arch transformer)")
+    parser.add_argument("--tf-dim", type=int, default=128, help="Transformer width (--arch transformer)")
+    parser.add_argument("--tf-heads", type=int, default=8, help="Transformer attention heads (--arch transformer)")
     
     args = parser.parse_args()
     
