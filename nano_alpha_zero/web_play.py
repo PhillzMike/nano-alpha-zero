@@ -136,18 +136,40 @@ class Game:
             return
         t0 = time.perf_counter()
         board = self.boards[-1]
-        policies, actions = self.mcts.search_with_actions([board], self.sims, self.evaluator)
-        policy = np.asarray(policies[0])
-        uci = get_move_uci_from_index(board, int(actions[0]))
-        top = []
-        for i in np.argsort(policy)[::-1][:5]:
-            if policy[i] <= 0:
-                break
-            m = chess.Move.from_uci(get_move_uci_from_index(board, int(i)))
-            top.append({"san": self.pc.san(m), "p": round(float(policy[i]), 3)})
+        if self.sims == 0:
+            uci, top = self.network_move(board)
+        else:
+            policies, actions = self.mcts.search_with_actions([board], self.sims, self.evaluator)
+            policy = np.asarray(policies[0])
+            uci = get_move_uci_from_index(board, int(actions[0]))
+            top = []
+            for i in np.argsort(policy)[::-1][:5]:
+                if policy[i] <= 0:
+                    break
+                m = chess.Move.from_uci(get_move_uci_from_index(board, int(i)))
+                top.append({"san": self.pc.san(m), "p": round(float(policy[i]), 3)})
         san = self.pc.san(chess.Move.from_uci(uci))
         self.play(uci)
         self.thinking = {"move": san, "top": top, "sims": self.sims, "ms": round(1000 * (time.perf_counter() - t0))}
+
+    def network_move(self, board):
+        """No search: the legal move with the highest policy-network probability."""
+        x = torch.from_numpy(np.asarray(board.to_feature_planes(), np.float16)[None]).cuda()
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+            p, _ = self.evaluator.net(x, output_policy_in_prob=True)
+        p = p[0].float().cpu().numpy()
+        legal = set(board.get_legal_moves())
+        probs = {}
+        for i in np.nonzero(p)[0]:
+            u = get_move_uci_from_index(board, int(i))
+            if u in legal:
+                probs[u] = probs.get(u, 0.0) + float(p[i])
+        if not probs:                       # every legal move underflowed to 0
+            probs = {u: 1.0 for u in legal}
+        total = sum(probs.values())
+        ranked = sorted(probs, key=probs.get, reverse=True)
+        top = [{"san": self.pc.san(chess.Move.from_uci(u)), "p": round(probs[u] / total, 3)} for u in ranked[:5]]
+        return ranked[0], top
 
     def undo(self):
         # go back to just before the human's last move (taking back the engine's reply too)
@@ -200,7 +222,7 @@ class Game:
 
     def pgn(self, result_text):
         game = chess.pgn.Game.from_board(self.pc)
-        engine = f"nano-alpha-zero {self.model_name.replace('.pt', '')} ({self.sims} sims)"
+        engine = f"nano-alpha-zero {self.model_name.replace('.pt', '')} ({f'{self.sims} sims' if self.sims else 'no search'})"
         status = self.status()
         if status == "Checkmate":
             result = "1-0" if self.pc.turn == chess.BLACK else "0-1"
@@ -257,7 +279,7 @@ def make_handler(game):
                 elif self.path == "/api/undo":
                     game.undo()
                 elif self.path == "/api/sims":
-                    game.sims = max(1, min(2000, int(req["sims"])))
+                    game.sims = max(0, min(2000, int(req["sims"])))
                 else:
                     return self.send(404, {"error": "not found"})
                 self.send(200, game.state())
@@ -270,7 +292,7 @@ def make_handler(game):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--sims", type=int, default=128)
+    parser.add_argument("--sims", type=int, default=128, help="0 = no search, network only")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", default="localhost")
     args = parser.parse_args()

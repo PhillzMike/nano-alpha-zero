@@ -89,7 +89,8 @@ textarea { width: 100%; font: 12px var(--mono); background: var(--bg); color: va
       <div class="row">
         <label for="sims">Engine search</label>
         <select id="sims">
-          <option value="4">4 sims (network only)</option>
+          <option value="0">No search (network only)</option>
+          <option value="4">4 sims</option>
           <option value="16">16 sims</option>
           <option value="32">32 sims (training)</option>
           <option value="128">128 sims</option>
@@ -178,7 +179,7 @@ function render() {
 
   const th = state.thinking;
   document.getElementById("think").innerHTML = th
-    ? `Engine played <b>${th.move}</b> · ${th.sims} sims · ${th.ms} ms · White's chances ${Math.round(100 * whiteShare)}%`
+    ? `Engine played <b>${th.move}</b> · ${th.sims ? th.sims + ' sims' : 'no search'} · ${th.ms} ms · White's chances ${Math.round(100 * whiteShare)}%`
     : `White's chances ${Math.round(100 * whiteShare)}%`;
   const cands = document.getElementById("cands");
   cands.innerHTML = "";
