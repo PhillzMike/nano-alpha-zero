@@ -259,8 +259,24 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
     torch.set_num_threads(config.get("inference_cpu_threads", 2))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     net = build_net(config).to(device)
-    if device.type == 'cuda':
-        net = torch.compile(net, mode='max-autotune', fullgraph=True)
+    dynamic = config.get("compile_dynamic", False)
+    use_trt = config.get("inference_backend", "compile") == "trt"
+    if use_trt:
+        # TensorRT fp16: engines are built from each weight update in a child process
+        from .trt_backend import builder_process, TrtRunner
+        trt_requests, trt_results = mp.Queue(), mp.Queue()
+        trt_builder = mp.Process(target=builder_process, args=(config, trt_requests, trt_results,
+                                 os.path.join(config["checkpoint_dir"], "trt_timing.cache")), daemon=True)
+        trt_builder.start()
+        trt_runner = None
+    elif device.type == 'cuda':
+        # Static shapes: one graph per batch size (1..num_actors x games_per_actor), each autotuned for
+        # its size. A single dynamic-shape graph loses ~1.4x at the usual 4096 positions.
+        if not dynamic:
+            for name in ("recompile_limit", "cache_size_limit"):
+                if hasattr(torch._dynamo.config, name):
+                    setattr(torch._dynamo.config, name, max(getattr(torch._dynamo.config, name), config["num_actors"] + 4))
+        net = torch.compile(net, mode='max-autotune', fullgraph=True, dynamic=None if dynamic else False)
     net.eval()
     
     num_actors = config["num_actors"]
@@ -281,12 +297,18 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
     # stream, so the GPU executes them in order, but gathering the next round's inputs
     # and returning the previous round's outputs overlap with GPU compute.
     depth = max(1, config.get("inference_pipeline_depth", 2))
+    # --inference-timing: CUDA events split each round's GPU time into input / network / output, and
+    # measure how long the GPU sat idle between rounds
+    timing = config.get("inference_timing", False)
+    gpu_t = {"in": 0.0, "net": 0.0, "out": 0.0, "idle": 0.0, "n": 0, "rows": 0}
+    last_done = [None]
     slots = [{
         "bb": torch.empty(total_games, BITBOARD_WORDS, dtype=torch.int64, pin_memory=True),
         "idx": torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.int16, pin_memory=True),
         "pol": torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.float16, pin_memory=True),
         "val": torch.empty(total_games, 1, dtype=torch.float32, pin_memory=True),
         "done": torch.cuda.Event(),
+        "ev": [torch.cuda.Event(enable_timing=True) for _ in range(3)] if timing else None,
     } for _ in range(depth)]
     free_slots = deque(slots)
     in_flight = deque()  # (slot, actor ids, rows)
@@ -294,7 +316,7 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
 
     # GPU buffers (rounds are serialised on s_comp, so one set is enough)
     gpu_bb = torch.empty(total_games, BITBOARD_WORDS, dtype=torch.int64, device=device)
-    gpu_feats = torch.empty(total_games, NUM_INPUT_PLANES, 8, 8, dtype=torch.bfloat16, device=device)
+    gpu_feats = torch.empty(total_games, NUM_INPUT_PLANES, 8, 8, dtype=torch.float32 if use_trt else torch.bfloat16, device=device)
     gpu_idx = torch.empty(total_games, MAX_LEGAL_MOVES, dtype=torch.int16, device=device)
     s_comp = torch.cuda.Stream()
 
@@ -311,16 +333,25 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
             slot["bb"][dst:dst+games_per_actor].copy_(torch.from_numpy(bitboards_global[src:src+games_per_actor]))
             slot["idx"][dst:dst+games_per_actor].copy_(torch.from_numpy(legal_index_global[src:src+games_per_actor]))
         with torch.cuda.stream(s_comp):
+            if timing: slot["ev"][0].record(s_comp)
             gpu_bb[:rows].copy_(slot["bb"][:rows], non_blocking=True)
             gpu_feats[:rows].copy_(expand_bitboards(gpu_bb[:rows]))
             gpu_idx[:rows].copy_(slot["idx"][:rows], non_blocking=True)
-            with torch.inference_mode(), torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=use_amp):
-                p, v = net(gpu_feats[:rows], output_policy_in_prob=True)
+            if timing: slot["ev"][1].record(s_comp)
+            if use_trt:
+                p, v = trt_runner(gpu_feats[:rows], s_comp)
+            else:
+                with torch.inference_mode(), torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=use_amp):
+                    p, v = net(gpu_feats[:rows], output_policy_in_prob=True)
+            if timing: slot["ev"][2].record(s_comp)
             # D2H Transfer: only the probabilities at each position's legal moves
             p = torch.gather(p, 1, gpu_idx[:rows].long())
             slot["pol"][:rows].copy_(p.half(), non_blocking=True)
             slot["val"][:rows].copy_(v.float(), non_blocking=True)
             slot["done"].record(s_comp)
+            if timing:
+                slot["end"] = torch.cuda.Event(enable_timing=True)   # fresh: read after this slot is reused
+                slot["end"].record(s_comp)
         in_flight.append((slot, actor_ids, rows))
         stats["rounds"] += 1
         stats["actors"] += len(actor_ids)
@@ -331,6 +362,13 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
         t0 = time.perf_counter()
         slot["done"].synchronize()
         t1 = time.perf_counter()
+        if timing:
+            e = slot["ev"]
+            gpu_t["in"] += e[0].elapsed_time(e[1]); gpu_t["net"] += e[1].elapsed_time(e[2])
+            gpu_t["out"] += e[2].elapsed_time(slot["end"]); gpu_t["n"] += 1; gpu_t["rows"] += rows
+            if last_done[0] is not None:   # GPU idle = previous round's end to this round's start
+                gpu_t["idle"] += max(0.0, last_done[0].elapsed_time(e[0]))
+            last_done[0] = slot["end"]
         res_pol = slot["pol"][:rows].numpy()
         res_val = slot["val"][:rows].numpy().reshape(-1)
         for k, aid in enumerate(actor_ids):
@@ -342,17 +380,58 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
         stats["wait_s"] += t1 - t0
         stats["scatter_s"] += time.perf_counter() - t1
 
+    def trt_poll(block):
+        """Swap in a newly built engine, if one is ready. Returns True if swapped."""
+        nonlocal trt_runner
+        try:
+            status, payload, secs = trt_results.get(timeout=1.0) if block else trt_results.get_nowait()
+        except Empty:
+            return False
+        if status != "ok":
+            print(f"[Inference] TensorRT build failed after {secs:.1f}s, keeping the previous engine: {payload}", flush=True)
+            return False
+        while in_flight:   # rounds in flight use the old engine's output buffers
+            finish()
+        trt_runner = TrtRunner(payload, total_games, device)
+        print(f"[Inference] TensorRT engine updated (built in {secs:.1f}s)", flush=True)
+        return True
+
     # Wait for initial model weights
     while not stop_event.is_set():
         try:
             state_dict = model_update_queue.get(timeout=1.0)
-            net.load_state_dict(state_dict)
+            if use_trt:
+                trt_requests.put(state_dict)
+            else:
+                net.load_state_dict(state_dict)
             break
         except Empty: continue
+    if use_trt:
+        while not stop_event.is_set() and trt_runner is None:
+            trt_poll(block=True)
+            if not trt_builder.is_alive() and trt_runner is None:
+                raise RuntimeError("TensorRT builder process died")
+
+    if device.type == 'cuda' and not dynamic and not use_trt:
+        # Compile every batch size now rather than stalling self-play the first time each one occurs
+        t0 = time.perf_counter()
+        with torch.cuda.stream(s_comp), torch.inference_mode(), torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=use_amp):
+            gpu_feats.zero_()
+            for k in range(1, num_actors + 1):
+                net(gpu_feats[:k * games_per_actor], output_policy_in_prob=True)
+        s_comp.synchronize()
+        print(f"[Inference] Compiled {num_actors} batch sizes in {time.perf_counter() - t0:.0f}s", flush=True)
 
     while not stop_event.is_set():
+        if use_trt:
+            # New weights go to the engine builder; the current engine keeps serving meanwhile
+            try:
+                while True:
+                    trt_requests.put(model_update_queue.get_nowait())
+            except Empty: pass
+            trt_poll(block=False)
         # Check for model updates (weights are copied in place: drain in-flight rounds first)
-        if not model_update_queue.empty():
+        elif not model_update_queue.empty():
             while in_flight:
                 finish()
             try:
@@ -368,6 +447,13 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
             print(f"[Inference] rounds/s={stats['rounds']/dt:.1f} actors/round={stats['actors']/r:.2f} "
                   f"gather={1000*stats['gather_s']/r:.2f}ms wait_gpu={1000*stats['wait_s']/r:.2f}ms "
                   f"scatter={1000*stats['scatter_s']/r:.2f}ms depth={depth}", flush=True)
+            if timing and gpu_t["n"]:
+                n = gpu_t["n"]
+                busy = gpu_t["in"] + gpu_t["net"] + gpu_t["out"]
+                print(f"[Inference] GPU per round: input={gpu_t['in']/n:.2f}ms net={gpu_t['net']/n:.2f}ms "
+                      f"output={gpu_t['out']/n:.2f}ms idle_between={gpu_t['idle']/n:.2f}ms rows/round={gpu_t['rows']/n:.0f} "
+                      f"busy={100*busy/(busy+gpu_t['idle']):.1f}%", flush=True)
+                gpu_t.update(dict.fromkeys(gpu_t, 0.0))
             stats = dict.fromkeys(stats, 0)
             stats_t0 = now
 
@@ -394,6 +480,9 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
         else:
             time.sleep(0)
 
+    if use_trt:
+        trt_requests.put(None)
+        trt_builder.join(timeout=10)
     shm.close()
     print("[Inference] Shutdown complete.")
 
@@ -602,7 +691,7 @@ def logging_process(log_queue, stop_event, config):
         wandb_run.finish()
     print("[Logger] Shutdown complete.")
 
-def actor_process(process_id, shm_name, request_ready, response_ready, data_queue, log_queue, stop_event, config):
+def actor_process(process_id, shm_name, request_ready, response_ready, data_queue, log_queue, stop_event, config, progress=None):
     """Actor process: CPU-only, uses SharedMemoryChannel for zero-copy inference."""
     torch.set_num_threads(1)
 
@@ -638,7 +727,12 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
     # Wait briefly for inference server to be ready
     time.sleep(2)
 
+    max_per_step = config.get("max_positions_per_step")
     while not stop_event.is_set():
+        if max_per_step and progress is not None:
+            # Throttle: stay within max_per_step positions per training step (progress = [ingested, steps])
+            while (progress[0] > config["min_batch_size"] + max_per_step * progress[1]) and not stop_event.is_set():
+                time.sleep(0.01)
         batch_to_search = boards
         t0_search = time.perf_counter()
         try:
@@ -784,7 +878,7 @@ def learning_rate(step, config):
     return lr_min + (base - lr_min) * 0.5 * (1 + math.cos(math.pi * t))
 
 
-def trainer_process(data_queue, log_queue, model_update_queue, stop_event, config):
+def trainer_process(data_queue, log_queue, model_update_queue, stop_event, config, progress=None):
     print("[Trainer] Starting.")
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -872,6 +966,8 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
                     replay_buffer.add([fen, move_count, halfmove_clock, nz_i, nz_v, value])
                 ingested["pending"] += len(game_data)
                 ingested["total"] += len(game_data)
+                if progress is not None:
+                    progress[0] += len(game_data)
 
     threading.Thread(target=ingest_games, name="ingest", daemon=True).start()
 
@@ -938,6 +1034,8 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
                 torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=config.get("grad_clip", 1.0))
                 optimizer.step()
                 step += 1
+                if progress is not None:
+                    progress[1] += 1
 
                 dt = time.time() - update_t0
                 total_training_time += dt
@@ -1066,10 +1164,10 @@ def get_best_legal_move(policy, board):
             
     assert False, f"Policy from MCTS did not contain any legal moves for FEN: {board.fen()}"
 
-def profiled_actor_process(process_id, shm_name, request_ready, response_ready, data_queue, log_queue, stop_event, config):
+def profiled_actor_process(process_id, shm_name, request_ready, response_ready, data_queue, log_queue, stop_event, config, **kw):
     profiler = cProfile.Profile()
     profiler.enable()
-    actor_process(process_id, shm_name, request_ready, response_ready, data_queue, log_queue, stop_event, config)
+    actor_process(process_id, shm_name, request_ready, response_ready, data_queue, log_queue, stop_event, config, **kw)
     profiler.disable()
     
     print(f"\n--- Actor {process_id} Profile (Top 30) ---")
@@ -1077,10 +1175,10 @@ def profiled_actor_process(process_id, shm_name, request_ready, response_ready, 
     stats.print_stats(50)
     print(f"--- End Actor {process_id} Profile ---\n")
 
-def profiled_trainer_process(data_queue, log_queue, model_update_queue, stop_event, config):
+def profiled_trainer_process(data_queue, log_queue, model_update_queue, stop_event, config, **kw):
     profiler = cProfile.Profile()
     profiler.enable()
-    trainer_process(data_queue, log_queue, model_update_queue, stop_event, config)
+    trainer_process(data_queue, log_queue, model_update_queue, stop_event, config, **kw)
     profiler.disable()
 
     print(f"\n--- Trainer Profile (Top 30) ---")
@@ -1132,13 +1230,17 @@ def run_parallel_training(config):
     all_processes.append(inf_server)
 
     # Start trainer
-    trainer = mp.Process(target=trainer_target, args=(data_queue, log_queue, model_update_queue, stop_event, config))
+    # [positions ingested, training steps] this session, for --max-positions-per-step
+    progress = mp.Array('q', 2, lock=False)
+    trainer = mp.Process(target=trainer_target, args=(data_queue, log_queue, model_update_queue, stop_event, config),
+                         kwargs={"progress": progress})
     trainer.start()
     all_processes.append(trainer)
 
     # Start CPU-only actors (all use same SHM name but different actor_ids)
     for i in range(num_actors):
-        actor = mp.Process(target=actor_target, args=(i, shm_name, None, None, data_queue, log_queue, stop_event, config))
+        actor = mp.Process(target=actor_target, args=(i, shm_name, None, None, data_queue, log_queue, stop_event, config),
+                           kwargs={"progress": progress})
         actor.start()
         all_processes.append(actor)
     
@@ -1165,6 +1267,10 @@ def run_parallel_training(config):
         if "Process-" in p.name or "actor" in p.name.lower(): # Crude way to identify actors if name not set
              p.join(timeout=5.0)
              
+    # The trainer pickles the replay buffer on shutdown, which takes minutes for millions of
+    # positions: give it time instead of killing it mid-write (that leaves a truncated file)
+    trainer.join(timeout=900)
+
     # Join everything else
     for p in all_processes:
         if p.is_alive():
@@ -1229,6 +1335,10 @@ if __name__ == "__main__":
     parser.add_argument("--c-scale", type=float, default=0.1, help="Gumbel c_scale parameter (mctx default 0.1)")
     parser.add_argument("--max-considered", type=int, dest="max_num_considered_actions", default=16, help="Gumbel root actions considered by sequential halving")
     parser.add_argument("--mcts-simulations", type=int, default=16, help="MCTS simulations per move")
+    parser.add_argument("--max-positions-per-step", type=float, default=None, help="pause self-play while it is more than this many positions per training step ahead of the trainer (fixes data per step across hardware/code speeds)")
+    parser.add_argument("--inference-timing", action="store_true", help="log the inference server's GPU time per round (input / network / output / idle)")
+    parser.add_argument("--inference-backend", choices=["compile", "trt"], default="compile", help="torch.compile bf16, or TensorRT fp16 (needs tensorrt-cu13 and onnx)")
+    parser.add_argument("--compile-dynamic", action="store_true", help="one dynamic-shape inference graph instead of one per batch size (slower, faster startup)")
     parser.add_argument("--inference-pipeline-depth", type=int, default=2, help="inference rounds in flight at once (1 = no overlap)")
     parser.add_argument("--inference-cpu-threads", type=int, default=2, help="torch CPU threads in the inference server")
     parser.add_argument("--replay-buffer-size", type=int, default=200000, help="Replay buffer capacity (positions)")

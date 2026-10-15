@@ -112,9 +112,14 @@ def load_net(path):
     sd = torch.load(path, map_location="cuda")
     sd = sd.get("model_state_dict", sd)
     sd = {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
+    # The architecture is read off the weights: SE layers, policy head type and head widths
     num_filters = sd["initial_conv.weight"].shape[0]
     num_blocks = len({k.split(".")[1] for k in sd if k.startswith("residual_blocks.")})
-    net = AlphaZeroNet(num_residual_blocks=num_blocks, num_filters=num_filters).cuda().eval()
+    conv_head = "policy_out.weight" in sd
+    net = AlphaZeroNet(num_residual_blocks=num_blocks, num_filters=num_filters,
+                       se=any(".se." in k for k in sd), policy_head="conv" if conv_head else "fc",
+                       policy_channels=2 if conv_head else sd["policy_conv.weight"].shape[0],
+                       value_channels=sd["value_conv.weight"].shape[0]).cuda().eval()
     net.load_state_dict(sd)
     return net
 
