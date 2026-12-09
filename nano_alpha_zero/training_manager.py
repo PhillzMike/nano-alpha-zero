@@ -1336,6 +1336,8 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
     draw_penalty = float(config.get("draw_penalty", 0.0))
     draw_keep_prob = float(config.get("draw_keep_prob", 1.0))
     num_random_moves = config.get("opening_random_moves", 0)
+    opening_random_prob = float(config.get("opening_random_prob", 1.0))
+    opening_full_plies = int(config.get("opening_full_plies", 0))
     opening_temp_plies = config.get("opening_temp_plies", 0)
     opening_temperature = config.get("opening_temperature", 1.0)
     inv_open_temp = 1.0 / opening_temperature if opening_temperature > 0 else 1.0
@@ -1355,6 +1357,7 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
     game_histories = [[] for _ in range(num_parallel_games)]
     game_plies = [0] * num_parallel_games
     first_moves = [{} for _ in range(num_parallel_games)]
+    use_random_open = [bool(np.random.random() < opening_random_prob) for _ in range(num_parallel_games)]
     total_games_played_by_actor = 0
     mcts_search_calls = 0
 
@@ -1375,7 +1378,11 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
         t0_search = time.perf_counter()
         try:
             if use_playout_cap:
-                is_full = np.random.random(num_parallel_games) < playout_cap_prob
+                record_pos = np.random.random(num_parallel_games) < playout_cap_prob
+                if opening_full_plies > 0:
+                    is_full = [bool(record_pos[i]) or (boards[i].move_count < opening_full_plies) for i in range(num_parallel_games)]
+                else:
+                    is_full = record_pos
                 sim_budgets = [full_sims if f else fast_sims for f in is_full]
                 gumbel_scales = [1.0 if f else fast_gumbel_scale for f in is_full]
                 max_c_list = [full_max_c if f else fast_max_c for f in is_full]
@@ -1388,6 +1395,7 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
                     max_considered_per_board=max_c_list,
                 )
             else:
+                record_pos = None
                 is_full = None
                 target_idx, target_val, target_offsets, search_actions = mcts.search_sparse(
                     boards, full_sims, nn_evaluator
@@ -1434,12 +1442,12 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
             nz_val = target_val[start:end]
             mover_is_white = current_board.turn == Player.White
             game_plies[i] += 1
-            if (not use_playout_cap) or is_full[i]:
+            if (not use_playout_cap) or record_pos[i]:
                 game_histories[i].append((batch_bbs[i], nz_idx, nz_val, mover_is_white))
 
             move_uci = None
             mc = current_board.move_count
-            if num_random_moves > 0 and mc < num_random_moves:
+            if num_random_moves > 0 and use_random_open[i] and mc < num_random_moves:
                 move_uci = np.random.choice(current_board.get_legal_moves())
                 new_board = current_board.make_move(move_uci)
             elif use_gumbel and mc < opening_temp_plies and len(nz_idx) > 0:
@@ -1496,6 +1504,7 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
                     game_histories[i] = []
                     game_plies[i] = 0
                     first_moves[i] = {}
+                    use_random_open[i] = bool(np.random.random() < opening_random_prob)
                     continue
 
                 # Pack recorded game positions into 5 contiguous numpy arrays (fast pickle, zero FEN strings)
@@ -1528,6 +1537,7 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
                 game_histories[i] = []
                 game_plies[i] = 0
                 first_moves[i] = {}
+                use_random_open[i] = bool(np.random.random() < opening_random_prob)
 
         t_move_total += time.perf_counter() - t1_search
 
@@ -1560,7 +1570,9 @@ def learning_rate(step, config):
     start, end = config.get("lr_decay_start"), config.get("lr_decay_end")
     if start is None or end is None or step < start:
         return base
-    lr_min = config.get("lr_min", base / 25)
+    lr_min = config.get("lr_min")
+    if lr_min is None:
+        lr_min = base / 25
     t = min(1.0, (step - start) / max(1, end - start))
     if config.get("lr_decay_shape", "cosine") == "linear":
         return base + (lr_min - base) * t
@@ -2335,6 +2347,8 @@ if __name__ == "__main__":
     parser.add_argument("--opening-temp-plies", type=int, default=0, help="Sample the first N plies of each self-play game from the search target flattened by --opening-temperature")
     parser.add_argument("--opening-temperature", type=float, default=1.0, help="Temperature T for those plies (target^(1/T))")
     parser.add_argument("--opening-random-moves", type=int, default=0, help="Number of random moves at start of game")
+    parser.add_argument("--opening-random-prob", type=float, default=1.0, help="Fraction of games applying --opening-random-moves")
+    parser.add_argument("--opening-full-plies", type=int, default=0, help="Always run full search (m=16) on first N plies under playout cap")
 
     # Gumbel MCTS
     parser.add_argument("--use-gumbel", action="store_true", default=True, help="Use Gumbel AlphaZero logic")

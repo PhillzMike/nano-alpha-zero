@@ -61,7 +61,7 @@ class GraphEvaluator(Evaluator):
     padded up to the next bucket size.
     """
 
-    BUCKETS = (1, 2, 4, 8, 16, 32, 64)
+    BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128)
 
     def __init__(self, net, capacity=1):
         super().__init__(net, capacity)
