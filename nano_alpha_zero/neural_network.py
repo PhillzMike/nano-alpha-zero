@@ -13,27 +13,125 @@ BITBOARD_WORDS = 14
 MAX_MOVES = 500  # must match chess_board.rs (move-count plane is move_count / MAX_MOVES)
 
 
-def expand_bitboards(bb):
-    """Expand compact positions (N, 14) int64 into the (N, 20, 8, 8) float16 input planes.
+def expand_bitboards(bb, dtype=torch.float16, shifts=None):
+    """Expand compact positions (N, 14) int64 into the (N, 20, 8, 8) input planes.
 
     Inverse of PyChessBoard.to_bitboards, producing exactly what to_feature_planes_f16 does,
     so the actors can send ~112 bytes per position instead of 2.5 KB.
     """
     n = bb.shape[0]
-    shifts = torch.arange(64, device=bb.device)
-    bits = ((bb[:, :13, None] >> shifts) & 1).to(torch.float16)        # (N, 13, 64), square = rank*8+file
+    if shifts is None:
+        shifts = torch.arange(64, device=bb.device)
+    bits = ((bb[:, :13, None] >> shifts) & 1).to(dtype)        # (N, 13, 64), square = rank*8+file
     misc = bb[:, 13]
-    flag = lambda i: ((misc >> i) & 1).to(torch.float16)[:, None].expand(n, 64)
-    scalar = lambda shift, denom: (((misc >> shift) & 0xFFFF).to(torch.float32) / denom).to(torch.float16)[:, None].expand(n, 64)
+    f0 = ((misc >> 0) & 1).to(dtype)[:, None].expand(n, 64)
+    f1 = ((misc >> 1) & 1).to(dtype)[:, None].expand(n, 64)
+    f2 = ((misc >> 2) & 1).to(dtype)[:, None].expand(n, 64)
+    f3 = ((misc >> 3) & 1).to(dtype)[:, None].expand(n, 64)
+    f4 = ((misc >> 4) & 1).to(dtype)[:, None].expand(n, 64)
+    mc = (((misc >> 16) & 0xFFFF).to(torch.float32) * (1.0 / MAX_MOVES)).to(dtype)[:, None].expand(n, 64)
+    hm = (((misc >> 32) & 0xFFFF).to(torch.float32) * (1.0 / 100.0)).to(dtype)[:, None].expand(n, 64)
     planes = torch.cat([
         bits[:, :12],                                     # 0-11 pieces
-        torch.stack([flag(0), flag(1), flag(2), flag(3)], 1),  # 12-15 castling
+        torch.stack([f0, f1, f2, f3], 1),                 # 12-15 castling
         bits[:, 12:13],                                   # 16 en passant
-        flag(4)[:, None],                                 # 17 white to move
-        scalar(16, MAX_MOVES)[:, None],                   # 18 move count
-        scalar(32, 100.0)[:, None],                       # 19 halfmove clock
+        f4[:, None],                                      # 17 white to move
+        mc[:, None],                                      # 18 move count
+        hm[:, None],                                      # 19 halfmove clock
     ], dim=1)
     return planes.view(n, NUM_INPUT_PLANES, 8, 8)
+
+
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _expand_bitboards_kernel(
+        bb_ptr,
+        out_ptr,
+        n_pos,
+        stride_n,
+        stride_c,
+        stride_sq,
+        INV_MAX_MOVES: tl.constexpr,
+        INV_HMC: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        if pid >= n_pos:
+            return
+        sq = tl.arange(0, 64)
+        bb_base = bb_ptr + pid * 14
+        out_base = out_ptr + pid * stride_n
+
+        for p in tl.static_range(12):
+            word = tl.load(bb_base + p)
+            tl.store(out_base + p * stride_c + sq * stride_sq, (word >> sq) & 1)
+
+        misc = tl.load(bb_base + 13)
+        for k in tl.static_range(4):
+            f = (misc >> k) & 1
+            tl.store(out_base + (12 + k) * stride_c + sq * stride_sq, tl.full((64,), f, tl.int64))
+
+        ep = tl.load(bb_base + 12)
+        tl.store(out_base + 16 * stride_c + sq * stride_sq, (ep >> sq) & 1)
+
+        wtm = (misc >> 4) & 1
+        tl.store(out_base + 17 * stride_c + sq * stride_sq, tl.full((64,), wtm, tl.int64))
+
+        mc = ((misc >> 16) & 0xFFFF).to(tl.float32) * INV_MAX_MOVES
+        tl.store(out_base + 18 * stride_c + sq * stride_sq, tl.full((64,), mc, tl.float32))
+
+        hm = ((misc >> 32) & 0xFFFF).to(tl.float32) * INV_HMC
+        tl.store(out_base + 19 * stride_c + sq * stride_sq, tl.full((64,), hm, tl.float32))
+
+    _HAS_TRITON = True
+except ImportError:
+    _HAS_TRITON = False
+
+
+def expand_bitboards_into(bb, out):
+    """Zero-allocation bitboard->planes expansion directly into preallocated `out` (N, 20, 8, 8).
+
+    Uses a single fused Triton kernel on CUDA (supports both NCHW and channels_last NHWC,
+    and float16/bfloat16/float32, without touching torch.compile/Dynamo so it is thread-safe).
+    """
+    if _HAS_TRITON and bb.is_cuda and out.is_cuda:
+        n = bb.shape[0]
+        stride_n, stride_c, stride_h, stride_w = out.stride()
+        if stride_h == 8 * stride_w:
+            _expand_bitboards_kernel[(n,)](
+                bb,
+                out,
+                n,
+                stride_n,
+                stride_c,
+                stride_w,
+                INV_MAX_MOVES=1.0 / MAX_MOVES,
+                INV_HMC=1.0 / 100.0,
+                num_warps=2,
+            )
+            return out
+    out.copy_(expand_bitboards(bb, dtype=out.dtype))
+    return out
+
+
+def make_bitboard_expander(device, dtype=torch.float16, channels_last=False):
+    """Returns a fast GPU bitboard->planes expander (fused Triton kernel on CUDA)."""
+    shifts = torch.arange(64, device=device)
+
+    def _expand(bb):
+        if _HAS_TRITON and bb.is_cuda:
+            out = torch.empty(bb.shape[0], NUM_INPUT_PLANES, 8, 8, dtype=dtype, device=bb.device)
+            if channels_last:
+                out = out.to(memory_format=torch.channels_last)
+            return expand_bitboards_into(bb, out)
+        out = expand_bitboards(bb, dtype=dtype, shifts=shifts)
+        if channels_last:
+            return out.to(memory_format=torch.channels_last)
+        return out
+
+    return _expand
 
 
 def canonicalize(x):
@@ -125,7 +223,7 @@ class AlphaZeroNet(nn.Module):
         self.value_fc1 = nn.Linear(value_channels * BOARD_SIZE, 256)
         self.value_fc2 = nn.Linear(256, 1)
 
-    def forward(self, x, output_policy_in_prob=False):
+    def forward(self, x, output_policy_in_prob=False, return_logits=False):
         # Input x is expected to be of shape (batch_size, NUM_INPUT_PLANES, 8, 8)
         
         if self.canonical:
@@ -143,14 +241,12 @@ class AlphaZeroNet(nn.Module):
             policy = self.policy_out(policy).permute(0, 2, 3, 1).reshape(policy.size(0), -1)
         else:
             policy = self.policy_fc(policy.reshape(policy.size(0), -1))
-        policy = F.log_softmax(policy, dim=1)
-
-        if output_policy_in_prob:
-            policy = torch.exp(policy)
+        if not return_logits:
+            policy = F.softmax(policy, dim=1) if output_policy_in_prob else F.log_softmax(policy, dim=1)
         
         # --- Value Head Forward Pass ---
         value = F.relu(self.value_bn(self.value_conv(out)))
-        value = value.view(value.size(0), -1) # Flatten
+        value = value.reshape(value.size(0), -1) # Flatten (reshape supports channels_last)
         value = F.relu(self.value_fc1(value))
         value = torch.tanh(self.value_fc2(value))
         
@@ -172,12 +268,12 @@ class TransformerNet(nn.Module):
         self.value_fc1 = nn.Linear(32 * BOARD_SIZE, 256)
         self.value_fc2 = nn.Linear(256, 1)
 
-    def forward(self, x, output_policy_in_prob=False):
+    def forward(self, x, output_policy_in_prob=False, return_logits=False):
         h = self.embed(canonicalize(x).flatten(2).transpose(1, 2)) + self.pos
         h = self.norm(self.encoder(h))
-        policy = F.log_softmax(self.policy_out(h).reshape(h.size(0), -1), dim=1)
-        if output_policy_in_prob:
-            policy = torch.exp(policy)
+        policy = self.policy_out(h).reshape(h.size(0), -1)
+        if not return_logits:
+            policy = F.softmax(policy, dim=1) if output_policy_in_prob else F.log_softmax(policy, dim=1)
         value = F.gelu(self.value_proj(h)).reshape(h.size(0), -1)
         value = torch.tanh(self.value_fc2(F.gelu(self.value_fc1(value))))
         return policy, value

@@ -1,8 +1,8 @@
 use chess::{
-    BitBoard, Board, BoardBuilder, BoardStatus, CastleRights, ChessMove, Color, Game, MoveGen,
+    BitBoard, Board, BoardBuilder, BoardStatus, ChessMove, Color, MoveGen,
     Piece, Rank, Square,
 };
-use numpy::{Ix2, Ix4, IxDyn, PyReadonlyArray2, ToPyArray};
+use numpy::{IxDyn, ToPyArray};
 use pyo3::prelude::*;
 use std::str::FromStr;
 
@@ -11,7 +11,7 @@ pub const BOARD_SIZE: usize = 64; // 8x8
 pub const NUM_INPUT_PLANES: usize = 20;
 pub const BITBOARD_WORDS: usize = 14;
 
-const MAX_MOVES: u16 = 500;
+pub(crate) const MAX_MOVES: u16 = 500;
 
 #[pyclass]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,11 +252,11 @@ impl PyChessBoard {
             return Ok(py_array.reshape(dims)?.to_object(py));
         }
 
-        // Single-threaded version of the logic
-        let all_planes: Vec<f32> = fens
-            .iter()
-            .zip(move_counts.iter())
-            .zip(halfmove_clocks.iter())
+        use rayon::prelude::*;
+        let per_board: Result<Vec<[[[f32; 8]; 8]; NUM_INPUT_PLANES]>, _> = fens
+            .par_iter()
+            .zip(move_counts.par_iter())
+            .zip(halfmove_clocks.par_iter())
             .map(|((fen, &mc), &hmc)| {
                 Board::from_str(fen).map(|board| {
                     let py_board = PyChessBoard {
@@ -268,24 +268,42 @@ impl PyChessBoard {
                     py_board.to_feature_planes()
                 })
             })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "Invalid FEN found in batch: {}",
-                    e
-                ))
-            })?
-            .into_iter() // Changed from .into_par_iter()
-            .flatten() // Flattens the Vec of 3D arrays into an iterator of 2D arrays
-            .flatten() // Flattens the 2D arrays into an iterator of 1D arrays
-            .flatten() // Flattens the 1D arrays into an iterator of f32s
             .collect();
+
+        let boards_planes = per_board.map_err(|e| {
+            PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "Invalid FEN found in batch: {}",
+                e
+            ))
+        })?;
+
+        let mut all_planes = Vec::with_capacity(batch_size * NUM_INPUT_PLANES * BOARD_SIZE);
+        for planes in &boards_planes {
+            for plane in planes {
+                for row in plane {
+                    all_planes.extend_from_slice(row);
+                }
+            }
+        }
 
         let py_array = all_planes.to_pyarray(py);
         let dims = IxDyn(&[batch_size, NUM_INPUT_PLANES, 8, 8]);
         let reshaped_array = py_array.reshape(dims)?;
 
         Ok(reshaped_array.to_object(py))
+    }
+
+    #[staticmethod]
+    pub fn batch_to_bitboards(py: Python, boards: &pyo3::types::PyList) -> PyResult<PyObject> {
+        let batch_size = boards.len();
+        let mut out = Vec::with_capacity(batch_size * BITBOARD_WORDS);
+        for item in boards.iter() {
+            let board: PyRef<PyChessBoard> = item.extract()?;
+            out.extend_from_slice(&board.to_bitboards());
+        }
+        let py_array = out.to_pyarray(py);
+        let dims = IxDyn(&[batch_size, BITBOARD_WORDS]);
+        Ok(py_array.reshape(dims)?.to_object(py))
     }
 
     /// OPTIMIZED: Returns a fixed-size 3D array instead of a Vec of Vecs.
@@ -421,109 +439,11 @@ impl PyChessBoard {
     /// bits 0-3 castling rights (own K, own Q, opponent K, opponent Q), bit 4 white to move,
     /// bits 16-31 move count, bits 32-47 halfmove clock.
     pub fn to_bitboards(&self) -> [i64; BITBOARD_WORDS] {
-        let mut words = [0i64; BITBOARD_WORDS];
-        let (current_player_color, opponent_color) = match self.turn() {
-            Player::White => (Color::White, Color::Black),
-            Player::Black => (Color::Black, Color::White),
-        };
-        let mut w = 0;
-        for color in [current_player_color, opponent_color] {
-            for piece in [Piece::Pawn, Piece::Knight, Piece::Bishop, Piece::Rook, Piece::Queen, Piece::King] {
-                words[w] = (self.board.color_combined(color) & self.board.pieces(piece)).0 as i64;
-                w += 1;
-            }
-        }
-        if let Some(ep_square) = self.board.en_passant() {
-            words[12] = (1u64 << ep_square.to_index()) as i64;
-        }
-        let own = self.board.castle_rights(current_player_color);
-        let opp = self.board.castle_rights(opponent_color);
-        let mut misc: u64 = 0;
-        misc |= own.has_kingside() as u64;
-        misc |= (own.has_queenside() as u64) << 1;
-        misc |= (opp.has_kingside() as u64) << 2;
-        misc |= (opp.has_queenside() as u64) << 3;
-        misc |= ((current_player_color == Color::White) as u64) << 4;
-        misc |= (self.move_count as u64) << 16;
-        misc |= (self.halfmove_clock as u64) << 32;
-        words[13] = misc as i64;
-        words
+        to_bitboards_from_parts(&self.board, self.move_count, self.halfmove_clock)
     }
 
     pub fn to_feature_planes_f16(&self) -> [[[half::f16; 8]; 8]; NUM_INPUT_PLANES] {
-        let mut planes = [[[half::f16::ZERO; 8]; 8]; NUM_INPUT_PLANES];
-        let (current_player_color, opponent_color) = match self.turn() {
-            Player::White => (Color::White, Color::Black),
-            Player::Black => (Color::Black, Color::White),
-        };
-
-        let mut plane_idx = 0;
-
-        // --- 12 Planes for Piece Positions ---
-        for color in [current_player_color, opponent_color] {
-            for piece in [
-                Piece::Pawn,
-                Piece::Knight,
-                Piece::Bishop,
-                Piece::Rook,
-                Piece::Queen,
-                Piece::King,
-            ] {
-                let bitboard = self.board.color_combined(color) & self.board.pieces(piece);
-                for sq in bitboard {
-                    let rank = sq.get_rank().to_index();
-                    let file = sq.get_file().to_index();
-                    planes[plane_idx][rank][file] = half::f16::from_f32(1.0);
-                }
-                plane_idx += 1;
-            }
-        }
-
-        // --- 4 Planes for Castling Rights ---
-        let current_player_rights = self.board.castle_rights(current_player_color);
-        if current_player_rights.has_kingside() {
-            planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
-        }
-        plane_idx += 1;
-        if current_player_rights.has_queenside() {
-            planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
-        }
-        plane_idx += 1;
-
-        let opponent_rights = self.board.castle_rights(opponent_color);
-        if opponent_rights.has_kingside() {
-            planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
-        }
-        plane_idx += 1;
-        if opponent_rights.has_queenside() {
-            planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
-        }
-        plane_idx += 1;
-
-        // --- 1 Plane for En Passant ---
-        if let Some(ep_square) = self.board.en_passant() {
-            let rank = ep_square.get_rank().to_index();
-            let file = ep_square.get_file().to_index();
-            planes[plane_idx][rank][file] = half::f16::from_f32(1.0);
-        }
-        plane_idx += 1;
-
-        // --- 1 Plane for Player Color ---
-        if current_player_color == Color::White {
-            planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
-        }
-        plane_idx += 1;
-
-        // --- 1 Plane for Move Count ---
-        let normalized_move_count = half::f16::from_f32(self.move_count as f32 / MAX_MOVES as f32);
-        planes[plane_idx] = [[normalized_move_count; 8]; 8];
-        plane_idx += 1;
-
-        // --- 1 Plane for Halfmove Clock ---
-        let normalized_halfmove_clock = half::f16::from_f32(self.halfmove_clock as f32 / 100.0);
-        planes[plane_idx] = [[normalized_halfmove_clock; 8]; 8];
-
-        planes
+        to_feature_planes_f16_from_parts(&self.board, self.move_count, self.halfmove_clock)
     }
 
     pub fn get_legal_moves_chess_move(&self) -> Vec<ChessMove> {
@@ -559,11 +479,10 @@ impl PyChessBoard {
         let piece = self.board.piece_on(move_obj.get_source());
         let is_pawn_move = piece == Some(Piece::Pawn);
         let is_capture = self.board.color_on(move_obj.get_dest()).is_some();
-        let is_en_passant = is_pawn_move && Some(move_obj.get_dest()) == self.board.en_passant();
 
         let new_board = self.board.make_move_new(move_obj);
 
-        let new_halfmove_clock = if is_pawn_move || is_capture || is_en_passant {
+        let new_halfmove_clock = if is_pawn_move || is_capture {
             0
         } else {
             self.halfmove_clock + 1
@@ -607,7 +526,123 @@ fn bitboard_to_plane(bb: BitBoard, plane: &mut [[f32; 8]; 8]) {
     }
 }
 
-fn is_insufficient_material_simple(board: &Board) -> bool {
+pub(crate) fn to_bitboards_from_parts(
+    board: &Board,
+    move_count: u16,
+    halfmove_clock: u16,
+) -> [i64; BITBOARD_WORDS] {
+    let mut words = [0i64; BITBOARD_WORDS];
+    let (current_player_color, opponent_color) = match board.side_to_move() {
+        Color::White => (Color::White, Color::Black),
+        Color::Black => (Color::Black, Color::White),
+    };
+    let mut w = 0;
+    for color in [current_player_color, opponent_color] {
+        let color_bb = board.color_combined(color);
+        for piece in [
+            Piece::Pawn,
+            Piece::Knight,
+            Piece::Bishop,
+            Piece::Rook,
+            Piece::Queen,
+            Piece::King,
+        ] {
+            words[w] = (color_bb & board.pieces(piece)).0 as i64;
+            w += 1;
+        }
+    }
+    if let Some(ep_square) = board.en_passant() {
+        words[12] = (1u64 << ep_square.to_index()) as i64;
+    }
+    let own = board.castle_rights(current_player_color);
+    let opp = board.castle_rights(opponent_color);
+    let mut misc: u64 = 0;
+    misc |= own.has_kingside() as u64;
+    misc |= (own.has_queenside() as u64) << 1;
+    misc |= (opp.has_kingside() as u64) << 2;
+    misc |= (opp.has_queenside() as u64) << 3;
+    misc |= ((current_player_color == Color::White) as u64) << 4;
+    misc |= (move_count as u64) << 16;
+    misc |= (halfmove_clock as u64) << 32;
+    words[13] = misc as i64;
+    words
+}
+
+pub(crate) fn to_feature_planes_f16_from_parts(
+    board: &Board,
+    move_count: u16,
+    halfmove_clock: u16,
+) -> [[[half::f16; 8]; 8]; NUM_INPUT_PLANES] {
+    let mut planes = [[[half::f16::ZERO; 8]; 8]; NUM_INPUT_PLANES];
+    let (current_player_color, opponent_color) = match board.side_to_move() {
+        Color::White => (Color::White, Color::Black),
+        Color::Black => (Color::Black, Color::White),
+    };
+
+    let mut plane_idx = 0;
+    for color in [current_player_color, opponent_color] {
+        let color_bb = board.color_combined(color);
+        for piece in [
+            Piece::Pawn,
+            Piece::Knight,
+            Piece::Bishop,
+            Piece::Rook,
+            Piece::Queen,
+            Piece::King,
+        ] {
+            let bitboard = color_bb & board.pieces(piece);
+            for sq in bitboard {
+                let rank = sq.get_rank().to_index();
+                let file = sq.get_file().to_index();
+                planes[plane_idx][rank][file] = half::f16::from_f32(1.0);
+            }
+            plane_idx += 1;
+        }
+    }
+
+    let current_player_rights = board.castle_rights(current_player_color);
+    if current_player_rights.has_kingside() {
+        planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
+    }
+    plane_idx += 1;
+    if current_player_rights.has_queenside() {
+        planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
+    }
+    plane_idx += 1;
+
+    let opponent_rights = board.castle_rights(opponent_color);
+    if opponent_rights.has_kingside() {
+        planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
+    }
+    plane_idx += 1;
+    if opponent_rights.has_queenside() {
+        planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
+    }
+    plane_idx += 1;
+
+    if let Some(ep_square) = board.en_passant() {
+        let rank = ep_square.get_rank().to_index();
+        let file = ep_square.get_file().to_index();
+        planes[plane_idx][rank][file] = half::f16::from_f32(1.0);
+    }
+    plane_idx += 1;
+
+    if current_player_color == Color::White {
+        planes[plane_idx] = [[half::f16::from_f32(1.0); 8]; 8];
+    }
+    plane_idx += 1;
+
+    let normalized_move_count = half::f16::from_f32(move_count as f32 / MAX_MOVES as f32);
+    planes[plane_idx] = [[normalized_move_count; 8]; 8];
+    plane_idx += 1;
+
+    let normalized_halfmove_clock = half::f16::from_f32(halfmove_clock as f32 / 100.0);
+    planes[plane_idx] = [[normalized_halfmove_clock; 8]; 8];
+
+    planes
+}
+
+pub(crate) fn is_insufficient_material_simple(board: &Board) -> bool {
     if board.pieces(Piece::Pawn).popcnt() > 0
         || board.pieces(Piece::Rook).popcnt() > 0
         || board.pieces(Piece::Queen).popcnt() > 0

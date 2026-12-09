@@ -70,46 +70,74 @@ def cleanup_old_files(checkpoint_dir, max_keep=5, max_replay_keep=1):
             except OSError as e:
                 logger.warning(f"Failed to remove old replay buffer {filepath}: {e}")
 
+def clean_state_dict(state_dict):
+    """Strip torch.compile's `_orig_mod.` prefix so checkpoints are backend-agnostic."""
+    return {k.replace("_orig_mod.", ""): v for k, v in state_dict.items()}
+
+
+def adapt_state_dict(state_dict, model):
+    """Match state_dict key prefixes to `model` (compiled or uncompiled)."""
+    clean = clean_state_dict(state_dict)
+    if hasattr(model, "_orig_mod"):
+        return {f"_orig_mod.{k}": v for k, v in clean.items()}
+    return clean
+
+
+def _atomic_torch_save(obj, path):
+    tmp = f"{path}.tmp.{os.getpid()}"
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+def _atomic_json_save(obj, path):
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=4)
+    os.replace(tmp, path)
+
+
 def save_checkpoint(checkpoint_dir, step, model_state, optimizer_state, metadata):
     """
-    Saves a checkpoint consisting of model weights, optimizer state, and a metadata JSON.
+    Atomically saves a checkpoint (model weights, optimizer state, metadata JSON).
+    Writes metadata last so a crash mid-save cannot leave an incomplete checkpoint
+    that `find_latest_step` would pick up.
     """
     os.makedirs(checkpoint_dir, exist_ok=True)
-    
-    # Save model
+
     model_path = os.path.join(checkpoint_dir, f"model_{step:06d}.pt")
-    torch.save(model_state, model_path)
-    # logger.info(f"Saved model to {model_path}")
-    
-    # Save optimizer
+    _atomic_torch_save(clean_state_dict(model_state), model_path)
+
     optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}.pt")
-    torch.save(optimizer_state, optimizer_path)
-    # logger.info(f"Saved optimizer to {optimizer_path}")
-    
-    # Save metadata
+    _atomic_torch_save(optimizer_state, optimizer_path)
+
     meta_path = os.path.join(checkpoint_dir, f"meta_{step:06d}.json")
-    with open(meta_path, "w") as f:
-        json.dump(metadata, f, indent=4)
-    # logger.info(f"Saved metadata to {meta_path}")
-    
+    _atomic_json_save(metadata, meta_path)
+
     cleanup_old_files(checkpoint_dir, max_keep=5)
 
 def find_latest_step(checkpoint_dir):
     """
-    Looks into checkpoint_dir and finds the largest step from model_XXXXXX.pt files.
+    Looks into checkpoint_dir and finds the largest complete step from model_XXXXXX.pt files
+    (requiring the corresponding meta_XXXXXX.json to exist).
     """
     if not os.path.exists(checkpoint_dir):
         return None
-    
+
     checkpoint_files = glob.glob(os.path.join(checkpoint_dir, "model_*.pt"))
     if not checkpoint_files:
         return None
-    
-    try:
-        steps = [int(os.path.basename(f).split('_')[1].split('.')[0]) for f in checkpoint_files]
-        return max(steps)
-    except (ValueError, IndexError):
-        return None
+
+    steps = []
+    for f in checkpoint_files:
+        base = os.path.basename(f)
+        try:
+            step = int(base.split('_')[1].split('.')[0])
+        except (ValueError, IndexError):
+            continue
+        meta_path = os.path.join(checkpoint_dir, f"meta_{step:06d}.json")
+        if os.path.exists(meta_path):
+            steps.append(step)
+    return max(steps) if steps else None
 
 def load_checkpoint(checkpoint_dir, step, device):
     """

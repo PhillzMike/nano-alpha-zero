@@ -1,6 +1,6 @@
 // alphazero_py/move_encoding.rs
 use crate::chess_board::Player;
-use chess::{Board, ChessMove, Color, File, Piece, Rank, Square};
+use chess::{Board, ChessMove, File, Piece, Rank, Square};
 
 pub const NUM_MOVE_PLANES: usize = 73;
 pub const POLICY_SIZE: usize = 64 * NUM_MOVE_PLANES; // 8 * 8 * 73 = 4672
