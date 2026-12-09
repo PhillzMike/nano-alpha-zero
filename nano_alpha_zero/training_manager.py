@@ -1,5 +1,6 @@
 
 import math
+import sys
 import argparse
 import ctypes
 import signal
@@ -40,6 +41,11 @@ from .checkpoint_manager import (
     clean_state_dict,
     adapt_state_dict,
 )
+from .quantization import (
+    load_weights_compat,
+    has_uncalibrated_quant,
+    calibrate_quant_scales,
+)
 from rust_mcts_core_py import (
     MCTS,
     ChessBoard,
@@ -64,9 +70,20 @@ def print_config(config):
     print("─" * 60)
     print(f"🚀 Run Name: {config['run']}")
     print(f"📁 Checkpoints: {config['checkpoint_dir']}")
-    print(f"🧠 Architecture: {config['num_residual_blocks']} blocks | {config['num_filters']} filters")
+    se_desc = f"SE(every={config.get('se_every', 1)}, conv1x1={config.get('se_conv1x1', False)})" if config.get("se") else "no-SE"
+    quant_desc = config.get("quant_mode", "none")
+    print(f"🧠 Architecture: {config['num_residual_blocks']} blocks | {config['num_filters']} filters | {se_desc} | quant={quant_desc}")
     print(f"👥 Actors: {config['num_actors']} | Batch Size: {config['training_batch_size']}")
-    print(f"🎮 Games per Actor: {config['games_per_actor']} | Simulations: {config['mcts_simulations']}")
+    pcp = float(config.get("playout_cap_prob", 1.0))
+    sim_desc = (
+        f"{config['mcts_simulations']} (playout-cap p={pcp:.2f}, fast={config.get('fast_simulations', 8)})"
+        if pcp < 1.0
+        else str(config["mcts_simulations"])
+    )
+    print(
+        f"🎮 Games per Actor: {config['games_per_actor']} | Simulations: {sim_desc} | "
+        f"EvalCache={config.get('eval_cache_size', 65536)} Dedup={config.get('dedup_batch', True)}"
+    )
     print(
         f"⚙️  Optim: Ratio={config.get('train_ratio', 1.0):.2f} | "
         f"Warmup={config.get('warmup_steps', 1000)} | DrawPen={config.get('draw_penalty', 0.0):.2f}"
@@ -163,25 +180,44 @@ def _register_shm_cuda(shm_buf, size):
     return None
 
 
-def _contiguous_runs(actor_ids):
-    """Group sorted actor IDs into contiguous (start_aid, count, packed_offset) spans."""
-    runs = []
-    if len(actor_ids) == 0:
-        return runs
-    start = int(actor_ids[0])
-    count = 1
-    packed = 0
-    for idx in range(1, len(actor_ids)):
-        aid = int(actor_ids[idx])
-        if aid == start + count:
-            count += 1
+def _build_pack_spans(actor_ids, batch_sizes, games_per_actor):
+    """Build contiguous (src_start, dst_start, length) copy spans for variable-size actor batches."""
+    spans = []
+    dst = 0
+    for aid in actor_ids:
+        aid = int(aid)
+        bs = int(batch_sizes[aid])
+        if bs <= 0 or bs > games_per_actor:
+            bs = games_per_actor
+        src = aid * games_per_actor
+        if spans and spans[-1][0] + spans[-1][2] == src and spans[-1][1] + spans[-1][2] == dst:
+            p_src, p_dst, p_len = spans[-1]
+            spans[-1] = (p_src, p_dst, p_len + bs)
         else:
-            runs.append((start, count, packed))
-            packed += count
-            start = aid
-            count = 1
-    runs.append((start, count, packed))
-    return runs
+            spans.append((src, dst, bs))
+        dst += bs
+    return spans, dst
+
+
+def _build_batch_buckets(min_batch: int, target_rows: int, max_rows: int, step: int = 128):
+    """Sorted fixed batch-size buckets for CUDA Graph capture / static torch.compile shapes."""
+    buckets = {min_batch, min(target_rows, max_rows)}
+    b = min_batch
+    while b < min(256, target_rows):
+        buckets.add(b)
+        b *= 2
+    b = max(min_batch, ((min_batch + step - 1) // step) * step)
+    while b <= min(target_rows, max_rows):
+        buckets.add(b)
+        b += step
+    return sorted(x for x in buckets if min_batch <= x <= max_rows)
+
+
+def _pick_bucket(rows: int, buckets):
+    for b in buckets:
+        if b >= rows:
+            return b
+    return None
 
 
 class NumpyReplayBuffer:
@@ -319,6 +355,169 @@ class NumpyReplayBuffer:
         return self.size
 
 
+class ReplayBatchChannel:
+    """4-slot 64-byte-aligned POSIX SHM ring buffer streaming pre-sampled batches from a dedicated
+    ReplayProcess into TrainerThread, eliminating ingest & sample_batch GIL contention in gpu_process."""
+
+    NUM_SLOTS = 4
+
+    @classmethod
+    def compute_offsets(cls, batch_size: int):
+        s = cls.NUM_SLOTS
+        meta_base = 0                                              # int64[4]: size, ingested_total, qsize, init_done
+        state_base = 32                                            # int32[s]: 0=FREE, 1=READY
+        maxk_base = state_base + s * 4                             # int32[s]: max_k per slot
+        bb_base = _align64(maxk_base + s * 4)                      # int64[s, B, BITBOARD_WORDS]
+        idx_base = _align64(bb_base + s * batch_size * BITBOARD_WORDS * 8)
+        pval_base = _align64(idx_base + s * batch_size * MAX_LEGAL_MOVES * 2)
+        val_base = _align64(pval_base + s * batch_size * MAX_LEGAL_MOVES * 4)
+        total_size = _align64(val_base + s * batch_size * 4)
+        return {
+            "meta": meta_base,
+            "state": state_base,
+            "max_k": maxk_base,
+            "bb": bb_base,
+            "idx": idx_base,
+            "pval": pval_base,
+            "val": val_base,
+            "header_size": bb_base,
+            "total_size": total_size,
+        }
+
+    def __init__(self, shm_name: str, batch_size: int):
+        self.batch_size = batch_size
+        self.shm = shared_memory.SharedMemory(name=shm_name, create=False)
+        off = self.compute_offsets(batch_size)
+        self.total_size = off["total_size"]
+        s = self.NUM_SLOTS
+        self.meta = np.ndarray((4,), dtype=np.int64, buffer=self.shm.buf, offset=off["meta"])
+        self.state = np.ndarray((s,), dtype=np.int32, buffer=self.shm.buf, offset=off["state"])
+        self.max_k = np.ndarray((s,), dtype=np.int32, buffer=self.shm.buf, offset=off["max_k"])
+        self.bb = np.ndarray((s, batch_size, BITBOARD_WORDS), dtype=np.int64, buffer=self.shm.buf, offset=off["bb"])
+        self.idx = np.ndarray((s, batch_size, MAX_LEGAL_MOVES), dtype=np.int16, buffer=self.shm.buf, offset=off["idx"])
+        self.pval = np.ndarray((s, batch_size, MAX_LEGAL_MOVES), dtype=np.float32, buffer=self.shm.buf, offset=off["pval"])
+        self.val = np.ndarray((s, batch_size), dtype=np.float32, buffer=self.shm.buf, offset=off["val"])
+
+    def close(self):
+        del self.meta, self.state, self.max_k, self.bb, self.idx, self.pval, self.val
+        self.shm.close()
+
+
+def replay_worker_process(replay_shm_name, data_queue, cmd_queue, stop_event, config, progress=None):
+    """Owns NumpyReplayBuffer, game ingestion, batch sampling, and replay persistence in its own OS
+    process so gpu_process has zero GIL contention between InferenceThread and TrainerThread."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    batch_size = config["training_batch_size"]
+    min_batch_size = config["min_batch_size"]
+    checkpoint_dir = config["checkpoint_dir"]
+
+    ch = ReplayBatchChannel(replay_shm_name, batch_size)
+    replay_buffer = NumpyReplayBuffer(capacity=config["replay_buffer_size"])
+
+    latest_step = find_latest_step(checkpoint_dir)
+    if latest_step is not None and config.get("save_replay_buffer", True):
+        replay_buffer_path = os.path.join(checkpoint_dir, f"replay_{latest_step:06d}.pkl")
+        if os.path.exists(replay_buffer_path):
+            with open(replay_buffer_path, "rb") as f:
+                loaded_buf = pickle.load(f)
+            if hasattr(loaded_buf, "bitboards"):
+                replay_buffer = loaded_buf
+            else:
+                print("[Replay] Converting legacy FEN replay buffer to bitboards...", flush=True)
+                replay_buffer = NumpyReplayBuffer.from_legacy(loaded_buf, config["replay_buffer_size"])
+            print(f"[Replay] Loaded replay buffer with {len(replay_buffer)} experiences.", flush=True)
+        else:
+            print(f"[Replay] No replay buffer found at {replay_buffer_path}.", flush=True)
+
+    ch.meta[0] = len(replay_buffer)
+    ch.meta[1] = 0
+    ch.meta[2] = 0
+    ch.meta[3] = 1  # Initialized
+
+    buffer_lock = threading.Lock()
+    ingested_total = [0]
+
+    def ingest_games():
+        while not stop_event.is_set():
+            try:
+                item = data_queue.get(timeout=0.5)
+            except Empty:
+                continue
+            bbs, pol_idx, pol_val, offsets, values = item
+            n = len(values)
+            with buffer_lock:
+                replay_buffer.add_game(bbs, pol_idx, pol_val, offsets, values)
+                ingested_total[0] += n
+                ch.meta[0] = len(replay_buffer)
+                ch.meta[1] = ingested_total[0]
+                try:
+                    ch.meta[2] = data_queue.qsize()
+                except NotImplementedError:
+                    pass
+                if progress is not None:
+                    progress[0] += n
+
+    t_ing = threading.Thread(target=ingest_games, name="replay-ingest", daemon=True)
+    t_ing.start()
+
+    slot = 0
+    num_slots = ReplayBatchChannel.NUM_SLOTS
+    try:
+        while not stop_event.is_set():
+            try:
+                while True:
+                    cmd, arg = cmd_queue.get_nowait()
+                    if cmd == "save" and config.get("save_replay_buffer", True):
+                        path = os.path.join(checkpoint_dir, f"replay_{arg:06d}.pkl")
+                        try:
+                            with buffer_lock:
+                                _atomic_pickle_dump(replay_buffer, path)
+                        except Exception as e:
+                            print(f"[Replay] Error saving replay buffer: {e}", flush=True)
+            except Empty:
+                pass
+
+            if ch.meta[0] < min_batch_size:
+                time.sleep(0.01)
+                continue
+
+            produced = False
+            for _ in range(num_slots):
+                if ch.state[slot] == 0:
+                    with buffer_lock:
+                        if len(replay_buffer) >= min_batch_size:
+                            _, _, _, _, max_k = replay_buffer.sample_batch(
+                                batch_size,
+                                out_bb=ch.bb[slot],
+                                out_idx=ch.idx[slot],
+                                out_pval=ch.pval[slot],
+                                out_val=ch.val[slot],
+                            )
+                            ch.max_k[slot] = max_k
+                            ch.state[slot] = 1
+                            produced = True
+                    slot = (slot + 1) % num_slots
+                    break
+                slot = (slot + 1) % num_slots
+            if not produced:
+                time.sleep(0.0005)
+    finally:
+        # Process any final save command sent right at shutdown
+        try:
+            while True:
+                cmd, arg = cmd_queue.get(timeout=0.2)
+                if cmd == "save" and config.get("save_replay_buffer", True):
+                    path = os.path.join(checkpoint_dir, f"replay_{arg:06d}.pkl")
+                    with buffer_lock:
+                        _atomic_pickle_dump(replay_buffer, path)
+                    print(f"[Replay] Saved final replay buffer to {path}", flush=True)
+        except Empty:
+            pass
+        ch.close()
+        data_queue.cancel_join_thread()
+        print("[Replay] Shutdown complete.", flush=True)
+
+
 class SharedMemoryChannel:
     """Zero-copy shared memory channel using a single 64-byte aligned global block."""
 
@@ -330,7 +529,8 @@ class SharedMemoryChannel:
         status_base = 0
         bs_base = num_actors * 4
         ml_base = num_actors * 8
-        feat_base = _align64(num_actors * 12)
+        ver_base = num_actors * 12
+        feat_base = _align64(ver_base + 4)
         pol_base = _align64(feat_base + total_games * BITBOARD_WORDS * 8)
         val_base = _align64(pol_base + total_games * MAX_LEGAL_MOVES * 2)
         idx_base = _align64(val_base + total_games * 4)
@@ -341,6 +541,7 @@ class SharedMemoryChannel:
             "status": status_base + (actor_id * 4),
             "batch_size": bs_base + (actor_id * 4),
             "max_legal": ml_base + (actor_id * 4),
+            "model_version": ver_base,
             "features": feat_base + (actor_id * gpa * BITBOARD_WORDS * 8),
             "policy": pol_base + (actor_id * gpa * MAX_LEGAL_MOVES * 2),
             "value": val_base + (actor_id * gpa * 4),
@@ -349,10 +550,12 @@ class SharedMemoryChannel:
             "global_status": status_base,
             "global_bs": bs_base,
             "global_max_legal": ml_base,
+            "global_model_version": ver_base,
             "global_features": feat_base,
             "global_policy": pol_base,
             "global_value": val_base,
             "global_legal_index": idx_base,
+            "header_size": feat_base,
             "total_size": total_size,
         }
 
@@ -372,6 +575,7 @@ class SharedMemoryChannel:
         self.status_view = np.ndarray((1,), dtype=np.int32, buffer=self.shm.buf, offset=offsets["status"])
         self.batch_size_view = np.ndarray((1,), dtype=np.int32, buffer=self.shm.buf, offset=offsets["batch_size"])
         self.max_legal_view = np.ndarray((1,), dtype=np.int32, buffer=self.shm.buf, offset=offsets["max_legal"])
+        self.model_version_view = np.ndarray((1,), dtype=np.int32, buffer=self.shm.buf, offset=offsets["model_version"])
         self.bitboard_view = np.ndarray(
             (games_per_actor, BITBOARD_WORDS),
             dtype=np.int64, buffer=self.shm.buf, offset=offsets["features"],
@@ -419,7 +623,7 @@ class SharedMemoryChannel:
 
 
 def inference_process(shm_names, request_ready_events, response_ready_events, model_update_queue, stop_event, config,
-                      is_thread=False):
+                      is_thread=False, capture_lock=None):
     """Pipelined inference server with cudaHostRegister zero-copy DMA, 3-stream overlap, and TRT refit."""
     if not is_thread:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -437,10 +641,15 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
 
     net = None
     trt_builder = trt_requests = trt_results = trt_runner = None
+    use_trt_cudagraph = use_trt and device.type == "cuda" and config.get("trt_cudagraph", True)
+    quant_mode = config.get("quant_mode", "none") or "none"
+    se_conv1x1 = bool(config.get("se_conv1x1", False))
+
     if use_trt:
-        from .trt_backend import builder_process, TrtRunner, compute_trt_opt_batch
+        from .trt_backend import builder_process, TrtRunner, compute_trt_opt_batch, compute_trt_min_batch
         trt_requests, trt_results = mp.Queue(), mp.Queue()
-        cache_path = os.path.join(config["checkpoint_dir"], "trt_timing_v2.cache")
+        cache_tag = f"{quant_mode}{'_c1' if se_conv1x1 else ''}_se{config.get('se_every', 1)}"
+        cache_path = os.path.join(config["checkpoint_dir"], f"trt_timing_v3_{cache_tag}.cache")
         trt_builder = mp.Process(
             target=builder_process,
             name="TRT-Builder",
@@ -448,32 +657,39 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
             daemon=True,
         )
         trt_builder.start()
+        min_batch = compute_trt_min_batch(config)
         opt_batch = compute_trt_opt_batch(config)
-        target_actors = max(1, min(num_actors, opt_batch // games_per_actor))
+        target_rows = opt_batch
     else:
         raw_net = build_net(config).to(device)
         if use_channels_last:
             raw_net = raw_net.to(memory_format=torch.channels_last)
         raw_net.eval()
+        min_batch = max(1, min(64, total_games))
+        target_actors = max(1, num_actors // 2)
+        target_rows = target_actors * games_per_actor
         if device.type == "cuda":
             if not dynamic:
                 for name in ("recompile_limit", "cache_size_limit"):
                     if hasattr(torch._dynamo.config, name):
-                        setattr(torch._dynamo.config, name, max(getattr(torch._dynamo.config, name), num_actors + 4))
+                        setattr(torch._dynamo.config, name, max(getattr(torch._dynamo.config, name), 32))
             net = torch.compile(raw_net, mode="max-autotune", fullgraph=True, dynamic=None if dynamic else False)
         else:
             net = raw_net
-        target_actors = max(1, num_actors // 2)
 
     if config.get("inference_target_actors"):
-        target_actors = max(1, min(num_actors, int(config["inference_target_actors"])))
+        target_actors_ov = max(1, min(num_actors, int(config["inference_target_actors"])))
+        target_rows = target_actors_ov * games_per_actor
+    min_batch = min(min_batch, target_rows)
 
     shm = shared_memory.SharedMemory(name=shm_names[0], create=False)
     offsets = SharedMemoryChannel.compute_offsets(0, num_actors, games_per_actor)
     shm_size = offsets["total_size"]
 
     status_global = np.ndarray((num_actors,), dtype=np.int32, buffer=shm.buf, offset=offsets["global_status"])
+    batch_size_global = np.ndarray((num_actors,), dtype=np.int32, buffer=shm.buf, offset=offsets["global_bs"])
     max_legal_global = np.ndarray((num_actors,), dtype=np.int32, buffer=shm.buf, offset=offsets["global_max_legal"])
+    model_version_global = np.ndarray((1,), dtype=np.int32, buffer=shm.buf, offset=offsets["global_model_version"])
     bitboards_global = np.ndarray((total_games, BITBOARD_WORDS), dtype=np.int64, buffer=shm.buf, offset=offsets["global_features"])
     policy_global = np.ndarray((total_games, MAX_LEGAL_MOVES), dtype=np.float16, buffer=shm.buf, offset=offsets["global_policy"])
     value_global = np.ndarray((total_games,), dtype=np.float32, buffer=shm.buf, offset=offsets["global_value"])
@@ -485,29 +701,40 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
     shm_idx_t = torch.from_numpy(legal_index_global)
     shm_pol_t = torch.from_numpy(policy_global)
     shm_val_t = torch.from_numpy(value_global)
-    print(
-        f"[Inference] backend={'trt' if use_trt else 'compile'} target_actors={target_actors} "
-        f"(batch={target_actors * games_per_actor}) shm_pinned={shm_pinned} colocated={is_thread}",
-        flush=True,
-    )
 
     depth = max(1, config.get("inference_pipeline_depth", 2))
     timing = config.get("inference_timing", False)
     gpu_t = {"in": 0.0, "net": 0.0, "out": 0.0, "idle": 0.0, "n": 0, "rows": 0}
     last_done = [None]
 
-    max_slot_rows = max(target_actors, num_actors) * games_per_actor
+    max_slot_rows = total_games
     feat_dtype = torch.float16 if use_trt else (torch.bfloat16 if use_amp else torch.float32)
 
+    # Fixed batch-size buckets for TRT CUDA Graphs or static torch.compile shapes
+    if use_trt_cudagraph:
+        graph_buckets = _build_batch_buckets(min_batch, target_rows, max_slot_rows, step=128)
+    elif (not use_trt) and device.type == "cuda" and (not dynamic):
+        graph_buckets = _build_batch_buckets(min_batch, target_rows, max_slot_rows, step=256)
+    else:
+        graph_buckets = []
+
+    print(
+        f"[Inference] backend={'trt' if use_trt else 'compile'} quant={quant_mode} "
+        f"target_rows={target_rows} min_batch={min_batch} cudagraph={use_trt_cudagraph} "
+        f"shm_pinned={shm_pinned} colocated={is_thread}",
+        flush=True,
+    )
+
     slots = []
-    for _ in range(depth):
+    for slot_id in range(depth):
         gpu_feats = torch.empty(max_slot_rows, NUM_INPUT_PLANES, 8, 8, dtype=feat_dtype, device=device)
         if use_channels_last:
             gpu_feats = gpu_feats.to(memory_format=torch.channels_last)
         slot = {
-            "gpu_bb": torch.empty(max_slot_rows, BITBOARD_WORDS, dtype=torch.int64, device=device),
+            "slot_id": slot_id,
+            "gpu_bb": torch.zeros(max_slot_rows, BITBOARD_WORDS, dtype=torch.int64, device=device),
             "gpu_feats": gpu_feats,
-            "gpu_idx": torch.empty(max_slot_rows, MAX_LEGAL_MOVES, dtype=torch.int16, device=device),
+            "gpu_idx": torch.zeros(max_slot_rows, MAX_LEGAL_MOVES, dtype=torch.int16, device=device),
             "gpu_pol": torch.empty(max_slot_rows, MAX_LEGAL_MOVES, dtype=torch.float16, device=device),
             "gpu_val": torch.empty(max_slot_rows, dtype=torch.float32, device=device),
             "h2d_done": torch.cuda.Event() if device.type == "cuda" else None,
@@ -517,14 +744,14 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
             "end": None,
         }
         if not shm_pinned:
-            slot["bb"] = torch.empty(max_slot_rows, BITBOARD_WORDS, dtype=torch.int64, pin_memory=(device.type == "cuda"))
-            slot["idx"] = torch.empty(max_slot_rows, MAX_LEGAL_MOVES, dtype=torch.int16, pin_memory=(device.type == "cuda"))
+            slot["bb"] = torch.zeros(max_slot_rows, BITBOARD_WORDS, dtype=torch.int64, pin_memory=(device.type == "cuda"))
+            slot["idx"] = torch.zeros(max_slot_rows, MAX_LEGAL_MOVES, dtype=torch.int16, pin_memory=(device.type == "cuda"))
             slot["pol"] = torch.empty(max_slot_rows, MAX_LEGAL_MOVES, dtype=torch.float16, pin_memory=(device.type == "cuda"))
             slot["val"] = torch.empty(max_slot_rows, dtype=torch.float32, pin_memory=(device.type == "cuda"))
         slots.append(slot)
 
     free_slots = deque(slots)
-    in_flight = deque()  # (slot, actor_ids, rows, runs)
+    in_flight = deque()  # (slot, actor_ids, rows, spans)
     IN_PROGRESS = 3
 
     if device.type == "cuda":
@@ -535,59 +762,63 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
         if not is_thread:
             with torch.cuda.stream(s_comp):
                 expand_bitboards_into(
-                    slots[0]["gpu_bb"][: target_actors * games_per_actor].zero_(),
-                    slots[0]["gpu_feats"][: target_actors * games_per_actor],
+                    slots[0]["gpu_bb"][: min(target_rows, max_slot_rows)].zero_(),
+                    slots[0]["gpu_feats"][: min(target_rows, max_slot_rows)],
                 )
             s_comp.synchronize()
     else:
         s_h2d = s_comp = s_d2h = None
 
-    stats = {"rounds": 0, "actors": 0, "gather_s": 0.0, "wait_s": 0.0, "scatter_s": 0.0}
+    stats = {"rounds": 0, "actors": 0, "rows": 0, "gather_s": 0.0, "wait_s": 0.0, "scatter_s": 0.0}
     stats_t0 = time.perf_counter()
     last_state_dict = None
     rr_cursor = 0
 
+    def _actor_bs(aid: int) -> int:
+        bs = int(batch_size_global[aid])
+        return bs if (0 < bs <= games_per_actor) else games_per_actor
+
     def pick_ready_actors(ready):
-        """Round-robin selection of up to target_actors from ready, preventing high-ID actor starvation."""
+        """Round-robin variable-batch packing of ready actors up to target_rows."""
         nonlocal rr_cursor
-        if len(ready) <= target_actors:
-            if len(ready) > 0:
-                rr_cursor = (int(ready[-1]) + 1) % num_actors
+        if len(ready) == 0:
             return ready
-        # Order ready indices starting from rr_cursor
         rotated = np.concatenate((ready[ready >= rr_cursor], ready[ready < rr_cursor]))
-        chosen = rotated[:target_actors]
-        rr_cursor = (int(chosen[-1]) + 1) % num_actors
+        chosen = []
+        acc = 0
+        for aid_np in rotated:
+            aid = int(aid_np)
+            bs = _actor_bs(aid)
+            if chosen and acc + bs > target_rows:
+                break
+            chosen.append(aid)
+            acc += bs
+        rr_cursor = (chosen[-1] + 1) % num_actors
         chosen.sort()
-        return chosen
+        return np.asarray(chosen, dtype=np.int64)
 
     def launch(actor_ids):
         t0 = time.perf_counter()
         slot = free_slots.popleft()
         status_global[actor_ids] = IN_PROGRESS
-        rows = len(actor_ids) * games_per_actor
+        spans, rows = _build_pack_spans(actor_ids, batch_size_global, games_per_actor)
         ml = int(max_legal_global[actor_ids].max())
         if ml < 1 or ml > MAX_LEGAL_MOVES:
             ml = MAX_LEGAL_MOVES
-        runs = _contiguous_runs(actor_ids)
 
         if device.type == "cuda":
             if shm_pinned:
                 with torch.cuda.stream(s_h2d):
                     if timing:
                         slot["ev"][0].record(s_h2d)
-                    for start_aid, cnt, packed in runs:
-                        s0, s1 = start_aid * games_per_actor, (start_aid + cnt) * games_per_actor
-                        d0, d1 = packed * games_per_actor, (packed + cnt) * games_per_actor
-                        slot["gpu_bb"][d0:d1].copy_(shm_bb_t[s0:s1], non_blocking=True)
-                        slot["gpu_idx"][d0:d1].copy_(shm_idx_t[s0:s1], non_blocking=True)
+                    for src, dst, length in spans:
+                        slot["gpu_bb"][dst : dst + length].copy_(shm_bb_t[src : src + length], non_blocking=True)
+                        slot["gpu_idx"][dst : dst + length].copy_(shm_idx_t[src : src + length], non_blocking=True)
                     slot["h2d_done"].record(s_h2d)
             else:
-                for start_aid, cnt, packed in runs:
-                    s0, s1 = start_aid * games_per_actor, (start_aid + cnt) * games_per_actor
-                    d0, d1 = packed * games_per_actor, (packed + cnt) * games_per_actor
-                    slot["bb"][d0:d1].copy_(shm_bb_t[s0:s1])
-                    slot["idx"][d0:d1].copy_(shm_idx_t[s0:s1])
+                for src, dst, length in spans:
+                    slot["bb"][dst : dst + length].copy_(shm_bb_t[src : src + length])
+                    slot["idx"][dst : dst + length].copy_(shm_idx_t[src : src + length])
                 with torch.cuda.stream(s_h2d):
                     if timing:
                         slot["ev"][0].record(s_h2d)
@@ -597,32 +828,57 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
 
             with torch.cuda.stream(s_comp):
                 s_comp.wait_event(slot["h2d_done"])
-                feats = expand_bitboards_into(slot["gpu_bb"][:rows], slot["gpu_feats"][:rows])
-                if timing:
-                    slot["ev"][1].record(s_comp)
-                if use_trt:
-                    p, v = trt_runner(feats, s_comp)
-                else:
-                    with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
-                        p, v = net(feats, return_logits=True)
-                if timing:
-                    slot["ev"][2].record(s_comp)
-                idx_l = slot["gpu_idx"][:rows, :ml].long()
-                if p.dtype == torch.float16:
-                    torch.gather(p, 1, idx_l, out=slot["gpu_pol"][:rows, :ml])
-                else:
-                    slot["gpu_pol"][:rows, :ml].copy_(torch.gather(p, 1, idx_l).half())
-                slot["gpu_val"][:rows].copy_(v.float().view(-1))
+                ran_graph = False
+                if use_trt and use_trt_cudagraph and not trt_runner.cudagraph_disabled:
+                    bucket = _pick_bucket(rows, graph_buckets)
+                    if bucket is not None:
+                        if timing:
+                            slot["ev"][1].record(s_comp)
+                        ran_graph = trt_runner.run_slot_graph(
+                            slot["slot_id"],
+                            bucket,
+                            slot["gpu_bb"],
+                            slot["gpu_feats"],
+                            slot["gpu_idx"],
+                            slot["gpu_pol"],
+                            slot["gpu_val"],
+                            s_comp,
+                            capture_lock=capture_lock,
+                        )
+                        if ran_graph and timing:
+                            slot["ev"][2].record(s_comp)
+
+                if not ran_graph:
+                    if use_trt:
+                        run_rows = max(rows, min_batch)
+                    elif (not dynamic) and graph_buckets:
+                        run_rows = _pick_bucket(rows, graph_buckets) or rows
+                    else:
+                        run_rows = rows
+                    feats = expand_bitboards_into(slot["gpu_bb"][:run_rows], slot["gpu_feats"][:run_rows])
+                    if timing:
+                        slot["ev"][1].record(s_comp)
+                    if use_trt:
+                        p, v = trt_runner(feats, s_comp)
+                    else:
+                        with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
+                            p, v = net(feats, return_logits=True)
+                    if timing:
+                        slot["ev"][2].record(s_comp)
+                    idx_l = slot["gpu_idx"][:rows, :ml].long()
+                    if p.dtype == torch.float16:
+                        torch.gather(p[:rows], 1, idx_l, out=slot["gpu_pol"][:rows, :ml])
+                    else:
+                        slot["gpu_pol"][:rows, :ml].copy_(torch.gather(p[:rows], 1, idx_l).half())
+                    slot["gpu_val"][:rows].copy_(v[:rows].float().view(-1))
                 slot["comp_done"].record(s_comp)
 
             with torch.cuda.stream(s_d2h):
                 s_d2h.wait_event(slot["comp_done"])
                 if shm_pinned:
-                    for start_aid, cnt, packed in runs:
-                        s0, s1 = packed * games_per_actor, (packed + cnt) * games_per_actor
-                        d0, d1 = start_aid * games_per_actor, (start_aid + cnt) * games_per_actor
-                        shm_pol_t[d0:d1].copy_(slot["gpu_pol"][s0:s1], non_blocking=True)
-                        shm_val_t[d0:d1].copy_(slot["gpu_val"][s0:s1], non_blocking=True)
+                    for src, dst, length in spans:
+                        shm_pol_t[src : src + length].copy_(slot["gpu_pol"][dst : dst + length], non_blocking=True)
+                        shm_val_t[src : src + length].copy_(slot["gpu_val"][dst : dst + length], non_blocking=True)
                 else:
                     slot["pol"][:rows].copy_(slot["gpu_pol"][:rows], non_blocking=True)
                     slot["val"][:rows].copy_(slot["gpu_val"][:rows], non_blocking=True)
@@ -631,11 +887,9 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
                     slot["end"].record(s_d2h)
                 slot["done"].record(s_d2h)
         else:
-            for start_aid, cnt, packed in runs:
-                s0, s1 = start_aid * games_per_actor, (start_aid + cnt) * games_per_actor
-                d0, d1 = packed * games_per_actor, (packed + cnt) * games_per_actor
-                slot["bb"][d0:d1].copy_(shm_bb_t[s0:s1])
-                slot["idx"][d0:d1].copy_(shm_idx_t[s0:s1])
+            for src, dst, length in spans:
+                slot["bb"][dst : dst + length].copy_(shm_bb_t[src : src + length])
+                slot["idx"][dst : dst + length].copy_(shm_idx_t[src : src + length])
             feats = expand_bitboards_into(slot["bb"][:rows], slot["gpu_feats"][:rows])
             with torch.inference_mode():
                 p, v = net(feats, return_logits=True)
@@ -643,17 +897,25 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
             slot["pol"][:rows, :ml].copy_(torch.gather(p, 1, idx_l).half())
             slot["val"][:rows].copy_(v.float().view(-1))
 
-        in_flight.append((slot, actor_ids, rows, runs))
+        in_flight.append((slot, actor_ids, rows, spans))
         stats["rounds"] += 1
         stats["actors"] += len(actor_ids)
+        stats["rows"] += rows
         stats["gather_s"] += time.perf_counter() - t0
 
     def finish():
-        slot, actor_ids, rows, runs = in_flight.popleft()
+        slot, actor_ids, rows, spans = in_flight.popleft()
         t0 = time.perf_counter()
         if device.type == "cuda":
             slot["done"].synchronize()
         t1 = time.perf_counter()
+        if not shm_pinned:
+            res_pol = slot["pol"][:rows].numpy()
+            res_val = slot["val"][:rows].numpy()
+            for src, dst, length in spans:
+                policy_global[src : src + length] = res_pol[dst : dst + length]
+                value_global[src : src + length] = res_val[dst : dst + length]
+        status_global[actor_ids] = 2  # Signal ResponseReady immediately before stats accounting
         if timing and device.type == "cuda":
             e = slot["ev"]
             gpu_t["in"] += e[0].elapsed_time(e[1])
@@ -664,15 +926,6 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
             if last_done[0] is not None:
                 gpu_t["idle"] += max(0.0, last_done[0].elapsed_time(e[0]))
             last_done[0] = slot["end"]
-        if not shm_pinned:
-            res_pol = slot["pol"][:rows].numpy()
-            res_val = slot["val"][:rows].numpy()
-            for start_aid, cnt, packed in runs:
-                s0, s1 = packed * games_per_actor, (packed + cnt) * games_per_actor
-                d0, d1 = start_aid * games_per_actor, (start_aid + cnt) * games_per_actor
-                policy_global[d0:d1] = res_pol[s0:s1]
-                value_global[d0:d1] = res_val[s0:s1]
-        status_global[actor_ids] = 2  # Signal ResponseReady
         free_slots.append(slot)
         stats["wait_s"] += t1 - t0
         stats["scatter_s"] += time.perf_counter() - t1
@@ -690,14 +943,16 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
             finish()
         if status == "engine":
             trt_runner = TrtRunner(payload, total_games, device)
-            print(f"[Inference] TensorRT refittable engine built in {secs:.1f}s", flush=True)
+            model_version_global[0] += 1
+            print(f"[Inference] TensorRT refittable engine built in {secs:.1f}s (ver={int(model_version_global[0])})", flush=True)
             return True
         if status == "refit" and trt_runner is not None:
             t_r = time.perf_counter()
             if trt_runner.refit(payload):
+                model_version_global[0] += 1
                 print(
                     f"[Inference] TensorRT engine refitted in {1000 * (time.perf_counter() - t_r):.0f}ms "
-                    f"(cpu export {1000 * secs:.0f}ms)",
+                    f"(cpu export {1000 * secs:.0f}ms, ver={int(model_version_global[0])})",
                     flush=True,
                 )
                 return True
@@ -715,7 +970,8 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
                 if use_trt:
                     trt_requests.put(state_dict)
                 else:
-                    net.load_state_dict(adapt_state_dict(state_dict, net))
+                    load_weights_compat(net, adapt_state_dict(state_dict, net))
+                    model_version_global[0] += 1
                 break
             except Empty:
                 continue
@@ -731,12 +987,11 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
             with torch.cuda.stream(s_comp), torch.inference_mode(), torch.autocast(
                 device_type="cuda", dtype=torch.bfloat16, enabled=use_amp
             ):
-                for k in range(1, target_actors + 1):
-                    r = k * games_per_actor
+                for r in graph_buckets:
                     feats = expand_bitboards_into(slots[0]["gpu_bb"][:r].zero_(), slots[0]["gpu_feats"][:r])
                     net(feats, return_logits=True)
             s_comp.synchronize()
-            print(f"[Inference] Compiled {target_actors} batch sizes in {time.perf_counter() - t0:.0f}s", flush=True)
+            print(f"[Inference] Compiled {len(graph_buckets)} batch buckets in {time.perf_counter() - t0:.0f}s", flush=True)
 
         while not stop_event.is_set():
             if use_trt:
@@ -751,12 +1006,16 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
             elif not model_update_queue.empty():
                 while in_flight:
                     finish()
+                updated = False
                 try:
                     while True:
                         state_dict = model_update_queue.get_nowait()
-                        net.load_state_dict(adapt_state_dict(state_dict, net))
+                        load_weights_compat(net, adapt_state_dict(state_dict, net))
+                        updated = True
                 except Empty:
                     pass
+                if updated:
+                    model_version_global[0] += 1
 
             now = time.perf_counter()
             if now - stats_t0 >= 30.0:
@@ -764,8 +1023,8 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
                 r = max(1, stats["rounds"])
                 print(
                     f"[Inference] rounds/s={stats['rounds']/dt:.1f} actors/round={stats['actors']/r:.2f} "
-                    f"gather={1000*stats['gather_s']/r:.2f}ms wait_gpu={1000*stats['wait_s']/r:.2f}ms "
-                    f"scatter={1000*stats['scatter_s']/r:.2f}ms depth={depth}",
+                    f"rows/round={stats['rows']/r:.0f} gather={1000*stats['gather_s']/r:.2f}ms "
+                    f"wait_gpu={1000*stats['wait_s']/r:.2f}ms scatter={1000*stats['scatter_s']/r:.2f}ms depth={depth}",
                     flush=True,
                 )
                 if timing and gpu_t["n"]:
@@ -790,12 +1049,15 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
                 time.sleep(0)
                 continue
 
-            if len(ready_indices) >= target_actors:
+            in_flight_actors = sum(len(item[1]) for item in in_flight)
+            ready_rows = sum(_actor_bs(int(a)) for a in ready_indices)
+            if ready_rows >= target_rows or (len(ready_indices) + in_flight_actors >= num_actors):
                 launch(pick_ready_actors(ready_indices))
             elif not in_flight:
                 t_w = time.perf_counter()
-                while len(ready_indices) < target_actors and (time.perf_counter() - t_w < 0.0004):
+                while ready_rows < target_rows and len(ready_indices) < num_actors and (time.perf_counter() - t_w < 0.0004):
                     ready_indices = np.flatnonzero(status_global == 1)
+                    ready_rows = sum(_actor_bs(int(a)) for a in ready_indices)
                 launch(pick_ready_actors(ready_indices))
             else:
                 time.sleep(0)
@@ -816,7 +1078,8 @@ def inference_process(shm_names, request_ready_events, response_ready_events, mo
                 pass
             del shm_reg, _c_buf
         del shm_bb_t, shm_idx_t, shm_pol_t, shm_val_t
-        del status_global, max_legal_global, bitboards_global, policy_global, value_global, legal_index_global
+        del status_global, batch_size_global, max_legal_global, model_version_global
+        del bitboards_global, policy_global, value_global, legal_index_global
         shm.close()
         print("[Inference] Shutdown complete.", flush=True)
 
@@ -886,6 +1149,7 @@ def logging_process(log_queue, stop_event, config):
     tp_moves = 0
     tp_first_t = tp_last_t = None
     tp_search_s = tp_loop_s = tp_wait_s = 0.0
+    tp_nn_evals = tp_cache_hits = tp_dedup_hits = 0
     tp_step0 = last_train_step = None
     tp_ingest0 = last_ingested = None
 
@@ -894,6 +1158,7 @@ def logging_process(log_queue, stop_event, config):
         if now - tp_t0 >= THROUGHPUT_EVERY_S:
             dt = now - tp_t0
             busy = tp_search_s + tp_loop_s
+            total_leaves = tp_nn_evals + tp_cache_hits + tp_dedup_hits
             stats = {
                 "throughput/selfplay_moves_per_sec": tp_moves / (tp_last_t - tp_first_t)
                 if tp_first_t and tp_last_t > tp_first_t
@@ -903,12 +1168,15 @@ def logging_process(log_queue, stop_event, config):
                 "throughput/actor_nn_wait_frac": tp_wait_s / busy if busy else 0.0,
                 "throughput/actor_search_cpu_frac": (tp_search_s - tp_wait_s) / busy if busy else 0.0,
                 "throughput/actor_python_loop_frac": tp_loop_s / busy if busy else 0.0,
+                "throughput/evals_per_move": tp_nn_evals / tp_moves if tp_moves else 0.0,
+                "throughput/cache_saved_frac": (tp_cache_hits + tp_dedup_hits) / total_leaves if total_leaves else 0.0,
             }
             print("[Throughput] " + "  ".join(f"{k.split('/')[1]}={v:.3f}" for k, v in stats.items()), flush=True)
             if wandb_run and last_train_step is not None:
                 if last_train_step >= wandb_run.step:
                     wandb_run.log(stats, step=last_train_step)
             tp_t0, tp_moves, tp_search_s, tp_loop_s, tp_wait_s = now, 0, 0.0, 0.0, 0.0
+            tp_nn_evals = tp_cache_hits = tp_dedup_hits = 0
             tp_first_t = tp_last_t
             tp_step0 = last_train_step
             tp_ingest0 = last_ingested
@@ -924,6 +1192,9 @@ def logging_process(log_queue, stop_event, config):
                 tp_search_s += msg["search_s"]
                 tp_loop_s += msg["loop_s"]
                 tp_wait_s += msg["nn_wait_s"]
+                tp_nn_evals += msg.get("nn_evals", 0)
+                tp_cache_hits += msg.get("cache_hits", 0)
+                tp_dedup_hits += msg.get("dedup_hits", 0)
             elif mtype == "game_result":
                 status = msg.get("status", "Unknown")
                 if status == "Checkmate" or msg.get("checkmate"):
@@ -1058,6 +1329,8 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
         c_visit=config.get("c_visit", 50.0),
         c_scale=config.get("c_scale", 0.1),
         max_num_considered_actions=config.get("max_num_considered_actions", 16),
+        eval_cache_size=int(config.get("eval_cache_size", 65536)),
+        dedup_batch=bool(config.get("dedup_batch", True)),
     )
     use_gumbel = config.get("use_gumbel", False)
     draw_penalty = float(config.get("draw_penalty", 0.0))
@@ -1067,17 +1340,27 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
     opening_temperature = config.get("opening_temperature", 1.0)
     inv_open_temp = 1.0 / opening_temperature if opening_temperature > 0 else 1.0
 
+    full_sims = int(config["mcts_simulations"])
+    full_max_c = int(config.get("max_num_considered_actions", 16))
+    playout_cap_prob = float(config.get("playout_cap_prob", 1.0))
+    fast_sims = int(config.get("fast_simulations", 8))
+    fast_max_c = int(config.get("fast_max_considered", 4))
+    fast_gumbel_scale = float(config.get("fast_gumbel_scale", 0.0))
+    use_playout_cap = playout_cap_prob < 1.0
+
     nn_evaluator = SharedMemoryChannel(process_id, num_actors, config["games_per_actor"], shm_name, stop_event)
 
     num_parallel_games = config["games_per_actor"]
     boards = [ChessBoard() for _ in range(num_parallel_games)]
     game_histories = [[] for _ in range(num_parallel_games)]
+    game_plies = [0] * num_parallel_games
     first_moves = [{} for _ in range(num_parallel_games)]
     total_games_played_by_actor = 0
     mcts_search_calls = 0
 
     t_search_total = 0.0
     t_move_total = 0.0
+    prev_cache_stats = (0, 0, 0, 0)
 
     time.sleep(2)
 
@@ -1091,12 +1374,32 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
 
         t0_search = time.perf_counter()
         try:
-            target_idx, target_val, target_offsets, search_actions = mcts.search_sparse(
-                boards, config["mcts_simulations"], nn_evaluator
-            )
+            if use_playout_cap:
+                is_full = np.random.random(num_parallel_games) < playout_cap_prob
+                sim_budgets = [full_sims if f else fast_sims for f in is_full]
+                gumbel_scales = [1.0 if f else fast_gumbel_scale for f in is_full]
+                max_c_list = [full_max_c if f else fast_max_c for f in is_full]
+                target_idx, target_val, target_offsets, search_actions = mcts.search_sparse(
+                    boards,
+                    full_sims,
+                    nn_evaluator,
+                    sim_budgets=sim_budgets,
+                    gumbel_scales=gumbel_scales,
+                    max_considered_per_board=max_c_list,
+                )
+            else:
+                is_full = None
+                target_idx, target_val, target_offsets, search_actions = mcts.search_sparse(
+                    boards, full_sims, nn_evaluator
+                )
             t1_search = time.perf_counter()
             t_search_total += t1_search - t0_search
             mcts_search_calls += 1
+            cur_cache_stats = mcts.cache_stats()
+            d_hits = cur_cache_stats[0] - prev_cache_stats[0]
+            d_dedup = cur_cache_stats[1] - prev_cache_stats[1]
+            d_evals = cur_cache_stats[2] - prev_cache_stats[2]
+            prev_cache_stats = cur_cache_stats
             try:
                 log_queue.put_nowait(
                     {
@@ -1106,6 +1409,9 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
                         "search_s": t_search_total,
                         "loop_s": t_move_total,
                         "nn_wait_s": nn_evaluator._wait_s,
+                        "cache_hits": d_hits,
+                        "dedup_hits": d_dedup,
+                        "nn_evals": d_evals,
                     }
                 )
             except Full:
@@ -1126,7 +1432,10 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
             start, end = int(target_offsets[i]), int(target_offsets[i + 1])
             nz_idx = target_idx[start:end]
             nz_val = target_val[start:end]
-            game_histories[i].append((batch_bbs[i], nz_idx, nz_val))
+            mover_is_white = current_board.turn == Player.White
+            game_plies[i] += 1
+            if (not use_playout_cap) or is_full[i]:
+                game_histories[i].append((batch_bbs[i], nz_idx, nz_val, mover_is_white))
 
             move_uci = None
             mc = current_board.move_count
@@ -1164,7 +1473,8 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
             if status != GameStatus.Ongoing:
                 total_games_played_by_actor += 1
                 hist = game_histories[i]
-                game_len = len(hist)
+                true_game_len = game_plies[i]
+                rec_len = len(hist)
 
                 try:
                     log_queue.put_nowait(
@@ -1172,7 +1482,7 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
                             "type": "game_result",
                             "status": str(status).split(".")[-1],
                             "actor_id": process_id,
-                            "game_length": game_len,
+                            "game_length": true_game_len,
                             "white_first_move": first_moves[i].get("white", ""),
                             "black_first_move": first_moves[i].get("black", ""),
                         }
@@ -1181,16 +1491,17 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
                     pass
 
                 is_mate = status == GameStatus.Checkmate
-                if not is_mate and draw_keep_prob < 1.0 and np.random.rand() > draw_keep_prob:
+                if rec_len == 0 or (not is_mate and draw_keep_prob < 1.0 and np.random.rand() > draw_keep_prob):
                     boards[i] = ChessBoard()
                     game_histories[i] = []
+                    game_plies[i] = 0
                     first_moves[i] = {}
                     continue
 
-                # Pack entire game into 5 contiguous numpy arrays (fast pickle, zero FEN strings)
+                # Pack recorded game positions into 5 contiguous numpy arrays (fast pickle, zero FEN strings)
                 bbs = np.stack([h[0] for h in hist], axis=0)
                 lengths = [len(h[1]) for h in hist]
-                offsets = np.empty(game_len + 1, dtype=np.int32)
+                offsets = np.empty(rec_len + 1, dtype=np.int32)
                 offsets[0] = 0
                 np.cumsum(lengths, out=offsets[1:])
                 if offsets[-1] > 0:
@@ -1201,19 +1512,21 @@ def actor_process(process_id, shm_name, request_ready, response_ready, data_queu
                     pol_val = np.empty(0, dtype=np.float32)
 
                 if is_mate:
-                    # Last mover delivered checkmate (+1.0), alternating sign backwards
-                    values = np.empty(game_len, dtype=np.float32)
-                    values[-1::-2] = 1.0
-                    if game_len > 1:
-                        values[-2::-2] = -1.0
+                    # Winner is `mover_is_white` (the side that just delivered checkmate).
+                    values = np.fromiter(
+                        (1.0 if h[3] == mover_is_white else -1.0 for h in hist),
+                        dtype=np.float32,
+                        count=rec_len,
+                    )
                 else:
-                    values = np.full(game_len, -draw_penalty, dtype=np.float32)
+                    values = np.full(rec_len, -draw_penalty, dtype=np.float32)
 
                 if not _put_with_stop(data_queue, (bbs, pol_idx, pol_val, offsets, values), stop_event):
                     break
 
                 boards[i] = ChessBoard()
                 game_histories[i] = []
+                game_plies[i] = 0
                 first_moves[i] = {}
 
         t_move_total += time.perf_counter() - t1_search
@@ -1261,7 +1574,8 @@ def _atomic_pickle_dump(obj, path):
     os.replace(tmp, path)
 
 
-def trainer_process(data_queue, log_queue, model_update_queue, stop_event, config, progress=None, is_thread=False):
+def trainer_process(data_queue, log_queue, model_update_queue, stop_event, config, progress=None,
+                    is_thread=False, capture_lock=None, replay_shm_name=None, replay_cmd_queue=None):
     if not is_thread:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     print("[Trainer] Starting.", flush=True)
@@ -1270,6 +1584,7 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
     use_amp = device.type == "cuda" and torch.cuda.is_bf16_supported()
     use_channels_last = device.type == "cuda" and config.get("arch", "resnet") == "resnet"
     train_stream = torch.cuda.Stream(priority=0) if (device.type == "cuda" and is_thread) else None
+    use_external_replay = replay_shm_name is not None
 
     raw_net = build_net(config).to(device)
     if use_channels_last:
@@ -1285,7 +1600,7 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
     checkpoint_dir = config["checkpoint_dir"]
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    replay_buffer = NumpyReplayBuffer(capacity=config["replay_buffer_size"])
+    replay_buffer = None if use_external_replay else NumpyReplayBuffer(capacity=config["replay_buffer_size"])
     step = 0
     total_training_time = 0.0
 
@@ -1293,7 +1608,7 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
     if latest_step is not None:
         print(f"[Trainer] Resuming training from step {latest_step}", flush=True)
         model_state, optimizer_state, metadata = load_checkpoint(checkpoint_dir, latest_step, device)
-        raw_net.load_state_dict(clean_state_dict(model_state))
+        load_weights_compat(raw_net, clean_state_dict(model_state))
         if optimizer_state:
             optimizer.load_state_dict(optimizer_state)
             if device.type == "cuda":
@@ -1317,7 +1632,7 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
             flush=True,
         )
 
-        if config.get("save_replay_buffer", True):
+        if not use_external_replay and config.get("save_replay_buffer", True):
             replay_buffer_path = os.path.join(checkpoint_dir, f"replay_{latest_step:06d}.pkl")
             if os.path.exists(replay_buffer_path):
                 with open(replay_buffer_path, "rb") as f:
@@ -1330,6 +1645,30 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
                 print(f"[Trainer] Loaded replay buffer with {len(replay_buffer)} experiences.", flush=True)
             else:
                 print(f"[Trainer] No replay buffer found at {replay_buffer_path}.", flush=True)
+
+    if (config.get("quant_mode", "none") or "none") != "none" and has_uncalibrated_quant(raw_net):
+        # Populate ActFakeQuant scales before exporting the initial quantized TRT engine
+        if (not use_external_replay) and len(replay_buffer) >= 64:
+            cal_bb, _, _, _, _ = replay_buffer.sample_batch(min(512, len(replay_buffer)))
+            cal_bb_t = torch.from_numpy(cal_bb).to(device)
+        else:
+            rng_cal = np.random.default_rng(0)
+            cal_boards = []
+            for _ in range(128):
+                b = ChessBoard()
+                for _ in range(int(rng_cal.integers(0, 40))):
+                    mvs = b.get_legal_moves()
+                    if b.get_game_status() != GameStatus.Ongoing:
+                        break
+                    b = b.make_move(mvs[int(rng_cal.integers(len(mvs)))])
+                cal_boards.append(b)
+            cal_bb_t = torch.from_numpy(ChessBoard.batch_to_bitboards(cal_boards)).to(device)
+        cal_x = expand_bitboards(cal_bb_t, dtype=torch.float32)
+        if use_channels_last:
+            cal_x = cal_x.to(memory_format=torch.channels_last)
+        calibrate_quant_scales(raw_net, cal_x, batch_size=128)
+        del cal_bb_t, cal_x
+        print(f"[Trainer] Calibrated {config['quant_mode']} activation scales before startup.", flush=True)
 
     if device.type == "cuda":
         compile_mode = config.get("trainer_compile_mode", "reduce-overhead")
@@ -1357,17 +1696,6 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
     log_every = max(1, int(config["log_every"]))
     training_started = False
 
-    # Preallocated pinned CPU + GPU staging buffers for fast async H2D & sparse policy loss
-    pin = device.type == "cuda"
-    pin_bb = torch.empty((batch_size, BITBOARD_WORDS), dtype=torch.int64, pin_memory=pin)
-    pin_idx = torch.empty((batch_size, MAX_LEGAL_MOVES), dtype=torch.int16, pin_memory=pin)
-    pin_pval = torch.empty((batch_size, MAX_LEGAL_MOVES), dtype=torch.float32, pin_memory=pin)
-    pin_val = torch.empty(batch_size, dtype=torch.float32, pin_memory=pin)
-    pin_bb_np = pin_bb.numpy()
-    pin_idx_np = pin_idx.numpy()
-    pin_pval_np = pin_pval.numpy()
-    pin_val_np = pin_val.numpy()
-
     gpu_bb = torch.empty((batch_size, BITBOARD_WORDS), dtype=torch.int64, device=device)
     gpu_state = torch.empty(
         (batch_size, NUM_INPUT_PLANES, 8, 8),
@@ -1380,202 +1708,305 @@ def trainer_process(data_queue, log_queue, model_update_queue, stop_event, confi
     gpu_pval = torch.empty((batch_size, MAX_LEGAL_MOVES), dtype=torch.float32, device=device)
     gpu_val = torch.empty((batch_size, 1), dtype=torch.float32, device=device)
 
+    replay_ch = replay_shm_reg = None
+    ext_bb_t = ext_idx_t = ext_pval_t = ext_val_t = None
+    h2d_ev = torch.cuda.Event() if device.type == "cuda" else None
+    cur_slot = 0
+    prev_ingested = 0
+
+    if use_external_replay:
+        replay_ch = ReplayBatchChannel(replay_shm_name, batch_size)
+        replay_shm_reg = _register_shm_cuda(replay_ch.shm.buf, replay_ch.total_size) if device.type == "cuda" else None
+        ext_bb_t = torch.from_numpy(replay_ch.bb)
+        ext_idx_t = torch.from_numpy(replay_ch.idx)
+        ext_pval_t = torch.from_numpy(replay_ch.pval)
+        ext_val_t = torch.from_numpy(replay_ch.val)
+        while not stop_event.is_set() and replay_ch.meta[3] == 0:
+            time.sleep(0.01)
+    else:
+        pin = device.type == "cuda"
+        pin_bb = torch.empty((batch_size, BITBOARD_WORDS), dtype=torch.int64, pin_memory=pin)
+        pin_idx = torch.empty((batch_size, MAX_LEGAL_MOVES), dtype=torch.int16, pin_memory=pin)
+        pin_pval = torch.empty((batch_size, MAX_LEGAL_MOVES), dtype=torch.float32, pin_memory=pin)
+        pin_val = torch.empty(batch_size, dtype=torch.float32, pin_memory=pin)
+        pin_bb_np = pin_bb.numpy()
+        pin_idx_np = pin_idx.numpy()
+        pin_pval_np = pin_pval.numpy()
+        pin_val_np = pin_val.numpy()
+
+        buffer_lock = threading.Lock()
+        ingested = {"pending": 0, "total": 0}
+
+        def ingest_games():
+            while not stop_event.is_set():
+                try:
+                    item = data_queue.get(timeout=0.5)
+                except Empty:
+                    continue
+                bbs, pol_idx, pol_val, offsets, values = item
+                n = len(values)
+                with buffer_lock:
+                    replay_buffer.add_game(bbs, pol_idx, pol_val, offsets, values)
+                    ingested["pending"] += n
+                    ingested["total"] += n
+                    if progress is not None:
+                        progress[0] += n
+
+        threading.Thread(target=ingest_games, name="ingest", daemon=True).start()
+
     samples_collected = 0.0
     time_last_train = time.time()
     last_fill_report = time.time()
 
-    buffer_lock = threading.Lock()
-    ingested = {"pending": 0, "total": 0}
-
-    def ingest_games():
-        while not stop_event.is_set():
-            try:
-                item = data_queue.get(timeout=0.5)
-            except Empty:
-                continue
-            bbs, pol_idx, pol_val, offsets, values = item
-            n = len(values)
-            with buffer_lock:
-                replay_buffer.add_game(bbs, pol_idx, pol_val, offsets, values)
-                ingested["pending"] += n
-                ingested["total"] += n
-                if progress is not None:
-                    progress[0] += n
-
-    threading.Thread(target=ingest_games, name="ingest", daemon=True).start()
-
     from contextlib import nullcontext
     stream_ctx = torch.cuda.stream(train_stream) if train_stream is not None else nullcontext()
-
-    with stream_ctx:
-        while not stop_event.is_set():
-            with buffer_lock:
-                new_samples = ingested["pending"]
-                ingested["pending"] = 0
-
-            if not training_started:
-                if len(replay_buffer) >= min_batch_size:
-                    print("[Trainer] Minimum buffer size reached. Starting training.", flush=True)
-                    training_started = True
-                    time_last_train = time.time()
-                    samples_collected = 0.0
-                else:
-                    if time.time() - last_fill_report >= 30:
-                        print(f"[Trainer] Filling replay buffer: {len(replay_buffer):,} / {min_batch_size:,} positions", flush=True)
-                        last_fill_report = time.time()
-                    time.sleep(1)
-                    continue
-
-            samples_collected += new_samples
-            num_updates = int((samples_collected * target_ratio) // batch_size)
-            if num_updates < 1:
-                time.sleep(0.005)
-                continue
-
-            train_dt = time.time() - time_last_train
-            samples_per_sec = samples_collected / train_dt if train_dt > 0 else 0.0
-
-            for _ in range(num_updates):
-                if stop_event.is_set():
-                    break
-                update_t0 = time.time()
-                with buffer_lock:
-                    _, _, _, _, max_k = replay_buffer.sample_batch(
-                        batch_size,
-                        out_bb=pin_bb_np,
-                        out_idx=pin_idx_np,
-                        out_pval=pin_pval_np,
-                        out_val=pin_val_np,
-                    )
-
-                gpu_bb.copy_(pin_bb, non_blocking=True)
-                gpu_idx[:, :max_k].copy_(pin_idx[:, :max_k], non_blocking=True)
-                gpu_pval[:, :max_k].copy_(pin_pval[:, :max_k], non_blocking=True)
-                gpu_val.view(-1).copy_(pin_val, non_blocking=True)
-
-                state_batch = expand_bitboards_into(gpu_bb, gpu_state)
-                idx_k = gpu_idx[:, :max_k].long()
-                pval_k = gpu_pval[:, :max_k]
-
-                if device.type == "cuda":
-                    torch.compiler.cudagraph_mark_step_begin()
-                optimizer.zero_grad(set_to_none=True)
-
-                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-                    pred_policy_logits, pred_value = net(state_batch)
-                    policy_loss = -(pval_k * pred_policy_logits.gather(1, idx_k)).sum(dim=1).mean()
-                    value_loss = F.mse_loss(pred_value, gpu_val)
-                    total_loss = policy_loss + value_loss
-
-                lr_now = learning_rate(step, config)
-                for pg in optimizer.param_groups:
-                    pg["lr"] = lr_now
-
-                total_loss.backward()
-                torch.nn.utils.clip_grad_norm_(raw_net.parameters(), max_norm=grad_clip)
-                optimizer.step()
-                step += 1
-                if progress is not None:
-                    progress[1] += 1
-
-                dt = time.time() - update_t0
-                total_training_time += dt
-
-                if step % log_every == 0:
-                    with torch.no_grad():
-                        log_p = pred_policy_logits.detach()
-                        entropy = -(torch.exp(log_p) * log_p).sum(dim=1).mean()
-                        pv_det = pred_value.detach()
-                        metrics = torch.stack(
-                            [
-                                total_loss.detach().float(),
-                                policy_loss.detach().float(),
-                                value_loss.detach().float(),
-                                entropy.float(),
-                                pv_det.mean().float(),
-                                pv_det.std().float(),
-                                gpu_val.mean().float(),
-                            ]
-                        ).tolist()
-
-                    msg = {
-                        "type": "train_stats",
-                        "step": step,
-                        "data": {
-                            "loss/total": metrics[0],
-                            "loss/policy": metrics[1],
-                            "loss/value": metrics[2],
-                            "loss/entropy": metrics[3],
-                            "value/mean_pred": metrics[4],
-                            "value/std_pred": metrics[5],
-                            "value/mean_target": metrics[6],
-                            "buffer/size": len(replay_buffer),
-                            "buffer/ingested_total": ingested["total"],
-                            "buffer/queue": data_queue.qsize(),
-                            "train/lr": lr_now,
-                            "stats/samples_per_sec": samples_per_sec,
-                            "stats/total_training_time": total_training_time,
-                        },
-                    }
-                    try:
-                        log_queue.put_nowait(msg)
-                    except Full:
-                        pass
-
-                if step > 0 and step % config["model_save_interval"] == 0 and not config.get("profile", False):
-                    if train_stream is not None:
-                        train_stream.synchronize()
-                    cpu_state = {k: v.detach().cpu() for k, v in raw_net.state_dict().items()}
-                    _put_with_stop(model_update_queue, cpu_state, stop_event)
-                    metadata = {
-                        "step": step,
-                        "config": config,
-                        "total_training_time": total_training_time,
-                    }
-                    save_checkpoint(checkpoint_dir, step, cpu_state, optimizer.state_dict(), metadata)
-
-                    if config.get("save_replay_buffer", True):
-                        replay_buffer_path = os.path.join(checkpoint_dir, f"replay_{step:06d}.pkl")
-                        try:
-                            with buffer_lock:
-                                _atomic_pickle_dump(replay_buffer, replay_buffer_path)
-                        except Exception as e:
-                            print(f"[Trainer] Error saving replay buffer during checkpoint: {e}")
-
-            samples_collected = max(0.0, samples_collected - (num_updates * batch_size / target_ratio))
-            time_last_train = time.time()
-
-        if train_stream is not None:
-            train_stream.synchronize()
-
-    print(f"\n[Trainer] Shutdown signal received. Saving final state at step {step}...", flush=True)
-    if not config.get("profile", False):
-        metadata = {
-            "step": step,
-            "config": config,
-            "total_training_time": total_training_time,
-        }
-        save_checkpoint(checkpoint_dir, step, raw_net.state_dict(), optimizer.state_dict(), metadata)
+    cap_lock_ctx = capture_lock if capture_lock is not None else nullcontext()
 
     try:
-        if config.get("save_replay_buffer", True):
-            replay_buffer_path = os.path.join(checkpoint_dir, f"replay_{step:06d}.pkl")
-            with buffer_lock:
-                _atomic_pickle_dump(replay_buffer, replay_buffer_path)
-            print(f"[Trainer] Saved final replay buffer to {replay_buffer_path}")
-    except Exception as e:
-        print(f"[Trainer] Error saving final replay buffer: {e}")
+        with stream_ctx:
+            while not stop_event.is_set():
+                if use_external_replay:
+                    buf_len = int(replay_ch.meta[0])
+                    tot_ing = int(replay_ch.meta[1])
+                    new_samples = tot_ing - prev_ingested
+                    prev_ingested = tot_ing
+                else:
+                    with buffer_lock:
+                        new_samples = ingested["pending"]
+                        ingested["pending"] = 0
+                        buf_len = len(replay_buffer)
+                        tot_ing = ingested["total"]
 
-    print("[Trainer] Shutdown complete.", flush=True)
+                if not training_started:
+                    if buf_len >= min_batch_size:
+                        print("[Trainer] Minimum buffer size reached. Starting training.", flush=True)
+                        training_started = True
+                        time_last_train = time.time()
+                        samples_collected = 0.0
+                    else:
+                        if time.time() - last_fill_report >= 30:
+                            print(f"[Trainer] Filling replay buffer: {buf_len:,} / {min_batch_size:,} positions", flush=True)
+                            last_fill_report = time.time()
+                        time.sleep(1)
+                        continue
+
+                samples_collected += new_samples
+                num_updates = int((samples_collected * target_ratio) // batch_size)
+                if num_updates < 1:
+                    time.sleep(0.005)
+                    continue
+
+                train_dt = time.time() - time_last_train
+                samples_per_sec = samples_collected / train_dt if train_dt > 0 else 0.0
+
+                for _ in range(num_updates):
+                    if stop_event.is_set():
+                        break
+                    update_t0 = time.time()
+
+                    if use_external_replay:
+                        while replay_ch.state[cur_slot] != 1:
+                            if stop_event.is_set():
+                                break
+                            time.sleep(0.0002)
+                        if stop_event.is_set():
+                            break
+                        max_k = int(replay_ch.max_k[cur_slot])
+                        src_bb = ext_bb_t[cur_slot]
+                        src_idx = ext_idx_t[cur_slot, :, :max_k]
+                        src_pval = ext_pval_t[cur_slot, :, :max_k]
+                        src_val = ext_val_t[cur_slot]
+                    else:
+                        with buffer_lock:
+                            _, _, _, _, max_k = replay_buffer.sample_batch(
+                                batch_size,
+                                out_bb=pin_bb_np,
+                                out_idx=pin_idx_np,
+                                out_pval=pin_pval_np,
+                                out_val=pin_val_np,
+                            )
+                        src_bb = pin_bb
+                        src_idx = pin_idx[:, :max_k]
+                        src_pval = pin_pval[:, :max_k]
+                        src_val = pin_val
+
+                    with cap_lock_ctx:
+                        gpu_bb.copy_(src_bb, non_blocking=True)
+                        gpu_idx[:, :max_k].copy_(src_idx, non_blocking=True)
+                        gpu_pval[:, :max_k].copy_(src_pval, non_blocking=True)
+                        gpu_val.view(-1).copy_(src_val, non_blocking=True)
+                        if use_external_replay and h2d_ev is not None:
+                            h2d_ev.record(train_stream if train_stream is not None else torch.cuda.current_stream())
+
+                        state_batch = expand_bitboards_into(gpu_bb, gpu_state)
+                        idx_k = gpu_idx[:, :max_k].long()
+                        pval_k = gpu_pval[:, :max_k]
+
+                        if device.type == "cuda":
+                            torch.compiler.cudagraph_mark_step_begin()
+                        optimizer.zero_grad(set_to_none=True)
+
+                        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+                            pred_policy_logits, pred_value = net(state_batch)
+                            policy_loss = -(pval_k * pred_policy_logits.gather(1, idx_k)).sum(dim=1).mean()
+                            value_loss = F.mse_loss(pred_value, gpu_val)
+                            total_loss = policy_loss + value_loss
+
+                        lr_now = learning_rate(step, config)
+                        for pg in optimizer.param_groups:
+                            pg["lr"] = lr_now
+
+                        total_loss.backward()
+                        torch.nn.utils.clip_grad_norm_(raw_net.parameters(), max_norm=grad_clip)
+                        optimizer.step()
+                        step += 1
+                        if progress is not None:
+                            progress[1] += 1
+
+                        if use_external_replay:
+                            if h2d_ev is not None:
+                                h2d_ev.synchronize()
+                            replay_ch.state[cur_slot] = 0
+                            cur_slot = (cur_slot + 1) % ReplayBatchChannel.NUM_SLOTS
+
+                        dt = time.time() - update_t0
+                        total_training_time += dt
+
+                        if step % log_every == 0:
+                            with torch.no_grad():
+                                log_p = pred_policy_logits.detach()
+                                entropy = -(torch.exp(log_p) * log_p).sum(dim=1).mean()
+                                pv_det = pred_value.detach()
+                                metrics = torch.stack(
+                                    [
+                                        total_loss.detach().float(),
+                                        policy_loss.detach().float(),
+                                        value_loss.detach().float(),
+                                        entropy.float(),
+                                        pv_det.mean().float(),
+                                        pv_det.std().float(),
+                                        gpu_val.mean().float(),
+                                    ]
+                                ).tolist()
+
+                            if use_external_replay:
+                                cur_buf_size = int(replay_ch.meta[0])
+                                cur_ing_tot = int(replay_ch.meta[1])
+                                cur_qsize = int(replay_ch.meta[2])
+                            else:
+                                cur_buf_size = len(replay_buffer)
+                                cur_ing_tot = ingested["total"]
+                                cur_qsize = data_queue.qsize()
+
+                            msg = {
+                                "type": "train_stats",
+                                "step": step,
+                                "data": {
+                                    "loss/total": metrics[0],
+                                    "loss/policy": metrics[1],
+                                    "loss/value": metrics[2],
+                                    "loss/entropy": metrics[3],
+                                    "value/mean_pred": metrics[4],
+                                    "value/std_pred": metrics[5],
+                                    "value/mean_target": metrics[6],
+                                    "buffer/size": cur_buf_size,
+                                    "buffer/ingested_total": cur_ing_tot,
+                                    "buffer/queue": cur_qsize,
+                                    "train/lr": lr_now,
+                                    "stats/samples_per_sec": samples_per_sec,
+                                    "stats/total_training_time": total_training_time,
+                                },
+                            }
+                            try:
+                                log_queue.put_nowait(msg)
+                            except Full:
+                                pass
+
+                        if step > 0 and step % config["model_save_interval"] == 0 and not config.get("profile", False):
+                            if train_stream is not None:
+                                train_stream.synchronize()
+                            cpu_state = {k: v.detach().cpu() for k, v in raw_net.state_dict().items()}
+                            optim_cpu = optimizer.state_dict()
+                        else:
+                            cpu_state = optim_cpu = None
+
+                    if cpu_state is not None:
+                        _put_with_stop(model_update_queue, cpu_state, stop_event)
+                        metadata = {
+                            "step": step,
+                            "config": config,
+                            "total_training_time": total_training_time,
+                        }
+                        save_checkpoint(checkpoint_dir, step, cpu_state, optim_cpu, metadata)
+
+                        if config.get("save_replay_buffer", True):
+                            if use_external_replay and replay_cmd_queue is not None:
+                                try:
+                                    replay_cmd_queue.put_nowait(("save", step))
+                                except Full:
+                                    pass
+                            elif replay_buffer is not None:
+                                replay_buffer_path = os.path.join(checkpoint_dir, f"replay_{step:06d}.pkl")
+                                try:
+                                    with buffer_lock:
+                                        _atomic_pickle_dump(replay_buffer, replay_buffer_path)
+                                except Exception as e:
+                                    print(f"[Trainer] Error saving replay buffer during checkpoint: {e}")
+
+                samples_collected = max(0.0, samples_collected - (num_updates * batch_size / target_ratio))
+                time_last_train = time.time()
+
+            if train_stream is not None:
+                train_stream.synchronize()
+
+        print(f"\n[Trainer] Shutdown signal received. Saving final state at step {step}...", flush=True)
+        if not config.get("profile", False):
+            metadata = {
+                "step": step,
+                "config": config,
+                "total_training_time": total_training_time,
+            }
+            save_checkpoint(checkpoint_dir, step, raw_net.state_dict(), optimizer.state_dict(), metadata)
+
+        try:
+            if config.get("save_replay_buffer", True):
+                if use_external_replay and replay_cmd_queue is not None:
+                    try:
+                        replay_cmd_queue.put_nowait(("save", step))
+                    except Full:
+                        pass
+                elif replay_buffer is not None:
+                    replay_buffer_path = os.path.join(checkpoint_dir, f"replay_{step:06d}.pkl")
+                    with buffer_lock:
+                        _atomic_pickle_dump(replay_buffer, replay_buffer_path)
+                    print(f"[Trainer] Saved final replay buffer to {replay_buffer_path}")
+        except Exception as e:
+            print(f"[Trainer] Error saving final replay buffer: {e}")
+    finally:
+        if replay_shm_reg is not None:
+            cudart, _c_buf, ptr = replay_shm_reg
+            try:
+                cudart.cudaHostUnregister(ctypes.c_void_p(ptr))
+            except Exception:
+                pass
+            del replay_shm_reg, _c_buf
+        if replay_ch is not None:
+            del ext_bb_t, ext_idx_t, ext_pval_t, ext_val_t
+            replay_ch.close()
+        print("[Trainer] Shutdown complete.", flush=True)
 
 
-def gpu_process(shm_names, data_queue, log_queue, stop_event, config, progress=None):
-    """Co-locates Inference and Trainer in a single CUDA context (two threads, separate priority streams).
+def gpu_process(shm_names, data_queue, log_queue, stop_event, config, progress=None,
+                replay_shm_name=None, replay_cmd_queue=None):
+    """Co-locates Inference and Trainer in a single CUDA context (two threads, separate streams).
 
     Eliminates inter-process GPU context switches and L2 cache flushes between self-play inference
-    and training on a single GPU.
+    and training on a single GPU, while delegating replay ingestion & batch sampling to ReplayProcess
+    to avoid Python GIL contention.
     """
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # Tight GIL switch interval prevents TrainerThread's Python/buffer loops from stalling InferenceThread
+    sys.setswitchinterval(0.0002)
     torch.set_num_threads(config.get("inference_cpu_threads", 2))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -1595,11 +2026,15 @@ def gpu_process(shm_names, data_queue, log_queue, stop_event, config, progress=N
         del dummy_bb
 
     local_weight_q = py_queue.Queue(maxsize=5)
+    capture_lock = threading.Lock()
     errors = []
 
     def _run_inf():
         try:
-            inference_process(shm_names, None, None, local_weight_q, stop_event, config, is_thread=True)
+            inference_process(
+                shm_names, None, None, local_weight_q, stop_event, config,
+                is_thread=True, capture_lock=capture_lock,
+            )
         except Exception:
             traceback.print_exc()
             errors.append("inference")
@@ -1607,7 +2042,11 @@ def gpu_process(shm_names, data_queue, log_queue, stop_event, config, progress=N
 
     def _run_tr():
         try:
-            trainer_process(data_queue, log_queue, local_weight_q, stop_event, config, progress=progress, is_thread=True)
+            trainer_process(
+                data_queue, log_queue, local_weight_q, stop_event, config,
+                progress=progress, is_thread=True, capture_lock=capture_lock,
+                replay_shm_name=replay_shm_name, replay_cmd_queue=replay_cmd_queue,
+            )
         except Exception:
             traceback.print_exc()
             errors.append("trainer")
@@ -1727,13 +2166,17 @@ def run_parallel_training(config):
 
     num_actors = config["num_actors"]
     games_per_actor = config["games_per_actor"]
-    shm_size = SharedMemoryChannel.compute_shm_size(num_actors, games_per_actor)
+    shm_offsets = SharedMemoryChannel.compute_offsets(0, num_actors, games_per_actor)
+    shm_size = shm_offsets["total_size"]
     shm_name = f"naz_global_{os.getpid()}"
     global_shm = shared_memory.SharedMemory(name=shm_name, create=True, size=shm_size)
+    global_shm.buf[:shm_offsets["header_size"]] = b"\x00" * shm_offsets["header_size"]
 
     all_processes = []
     actor_processes = []
     trainer = None
+    replay_shm = None
+    replay_shm_name = None
 
     try:
         trainer_target = profiled_trainer_process if profile else trainer_process
@@ -1751,11 +2194,30 @@ def run_parallel_training(config):
             and config.get("inference_backend", "compile") == "trt"
         )
         if colocate:
+            r_off = ReplayBatchChannel.compute_offsets(config["training_batch_size"])
+            replay_shm_name = f"naz_replay_{os.getpid()}"
+            replay_shm = shared_memory.SharedMemory(name=replay_shm_name, create=True, size=r_off["total_size"])
+            replay_shm.buf[:r_off["header_size"]] = b"\x00" * r_off["header_size"]
+            replay_cmd_queue = mp.Queue(maxsize=16)
+
+            replay_worker = mp.Process(
+                target=replay_worker_process,
+                name="Replay",
+                args=(replay_shm_name, data_queue, replay_cmd_queue, stop_event, config),
+                kwargs={"progress": progress},
+            )
+            replay_worker.start()
+            all_processes.append(replay_worker)
+
             gpu_worker = mp.Process(
                 target=gpu_process,
                 name="GPU-Worker",
                 args=([shm_name], data_queue, log_queue, stop_event, config),
-                kwargs={"progress": progress},
+                kwargs={
+                    "progress": progress,
+                    "replay_shm_name": replay_shm_name,
+                    "replay_cmd_queue": replay_cmd_queue,
+                },
             )
             gpu_worker.start()
             trainer = gpu_worker
@@ -1831,6 +2293,13 @@ def run_parallel_training(config):
             print(f"[Manager] Unlinked global SHM {shm_name}", flush=True)
         except FileNotFoundError:
             pass
+        if replay_shm is not None:
+            replay_shm.close()
+            try:
+                replay_shm.unlink()
+                print(f"[Manager] Unlinked replay SHM {replay_shm_name}", flush=True)
+            except FileNotFoundError:
+                pass
 
 
 if __name__ == "__main__":
@@ -1876,12 +2345,21 @@ if __name__ == "__main__":
     parser.add_argument("--c-scale", type=float, default=0.1, help="Gumbel c_scale parameter (mctx default 0.1)")
     parser.add_argument("--max-considered", type=int, dest="max_num_considered_actions", default=16, help="Gumbel root actions considered by sequential halving")
     parser.add_argument("--mcts-simulations", type=int, default=16, help="MCTS simulations per move")
+    parser.add_argument("--eval-cache-size", type=int, default=65536, help="Per-actor Rust NN eval cache entries (0 disables)")
+    parser.add_argument("--no-dedup", action="store_false", dest="dedup_batch", default=True, help="Disable in-batch leaf deduplication in Rust MCTS")
+    parser.add_argument("--playout-cap-prob", type=float, default=1.0, help="KataGo playout cap randomization: probability of full search (1.0 disables; e.g. 0.25)")
+    parser.add_argument("--fast-simulations", type=int, default=8, help="Simulations on fast (unrecorded) moves when --playout-cap-prob < 1.0")
+    parser.add_argument("--fast-max-considered", type=int, default=4, help="Gumbel max considered actions on fast moves")
+    parser.add_argument("--fast-gumbel-scale", type=float, default=0.0, help="Gumbel root noise scale on fast moves (0.0 = greedy strong play)")
     parser.add_argument("--max-positions-per-step", type=float, default=None, help="pause self-play while it is more than this many positions per training step ahead of the trainer")
     parser.add_argument("--inference-timing", action="store_true", help="log the inference server's GPU time per round (input / network / output / idle)")
-    parser.add_argument("--inference-backend", choices=["compile", "trt"], default="compile", help="torch.compile bf16, or TensorRT fp16 (needs tensorrt-cu13 and onnx)")
+    parser.add_argument("--inference-backend", choices=["compile", "trt"], default="compile", help="torch.compile bf16, or TensorRT fp16/fp8/int8 (needs tensorrt-cu13 and onnx)")
     parser.add_argument("--compile-dynamic", action="store_true", help="one dynamic-shape inference graph instead of one per batch size")
     parser.add_argument("--inference-pipeline-depth", type=int, default=2, help="inference rounds in flight at once (1 = no overlap)")
     parser.add_argument("--inference-target-actors", type=int, default=None, help="override actors packed per inference round (default: auto L2-optimal)")
+    parser.add_argument("--trt-opt-batch", type=int, default=None, help="override TensorRT optimization-profile batch size (default: auto L2-optimal)")
+    parser.add_argument("--trt-opt-level", type=int, default=3, help="TensorRT builder optimization level (0-5)")
+    parser.add_argument("--no-trt-cudagraph", action="store_false", dest="trt_cudagraph", default=True, help="disable TensorRT CUDA Graph capture")
     parser.add_argument("--inference-cpu-threads", type=int, default=2, help="torch CPU threads in the inference server")
     parser.add_argument("--no-colocate-gpu", action="store_false", dest="colocate_gpu", default=True, help="run TRT inference and trainer in separate OS processes instead of sharing one CUDA context")
     parser.add_argument("--trainer-compile-mode", choices=["reduce-overhead", "default", "max-autotune-no-cudagraphs"], default="reduce-overhead", help="torch.compile mode for the trainer")
@@ -1891,7 +2369,12 @@ if __name__ == "__main__":
     parser.add_argument("--num-res-blocks", type=int, dest="num_residual_blocks", default=10, help="Number of residual blocks")
     parser.add_argument("--num-filters", type=int, default=256, help="Number of filters in conv layers")
     parser.add_argument("--arch", choices=["resnet", "transformer"], default="resnet")
-    parser.add_argument("--se", action="store_true", help="Squeeze-excitation in every residual block")
+    parser.add_argument("--se", action="store_true", help="Squeeze-excitation in residual blocks")
+    parser.add_argument("--se-every", type=int, default=1, help="Place SE on every Nth residual block when --se is enabled (1=all, 2=every 2nd)")
+    parser.add_argument("--se-conv1x1", action="store_true", help="Express SE via 4D AvgPool2d + 1x1 Conv2d (100%% weight-compatible)")
+    parser.add_argument("--quant-mode", choices=["none", "fp8", "int8"], default="none", help="Quantization-aware training + TRT explicit Q/DQ mode for residual convs")
+    parser.add_argument("--quant-weight-per-tensor", action="store_false", dest="quant_weight_per_channel", default=None, help="Use per-tensor weight quantization scales (default: per-channel for int8, per-tensor for fp8)")
+    parser.add_argument("--quant-weight-per-channel", action="store_true", dest="quant_weight_per_channel", default=argparse.SUPPRESS, help="Use per-channel weight quantization scales")
     parser.add_argument("--policy-head", choices=["fc", "conv"], default="fc", help="fc: 1x1 conv + linear; conv: AlphaZero 73 planes per square")
     parser.add_argument("--policy-channels", type=int, default=2, help="Channels before the fc policy layer")
     parser.add_argument("--value-channels", type=int, default=1, help="Channels before the value fc layers")

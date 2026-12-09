@@ -1,8 +1,12 @@
-"""TensorRT fp16 backend for the inference server (--inference-backend trt).
+"""TensorRT fp16/fp8/int8 backend for the inference server (--inference-backend trt).
 
-Builds a refittable fp16 engine once at startup (using a timing cache on disk), then updates
-weights in-place via OnnxParserRefitter (~70 ms) from ONNX bytes exported on CPU in a background
-process — avoiding multi-second GPU rebuild stalls during training.
+Builds a refittable engine once at startup (using a timing cache on disk), then updates
+weights (and Q/DQ scales) in-place via OnnxParserRefitter (~70 ms) from ONNX bytes exported
+on CPU in a background process — avoiding multi-second GPU rebuild stalls during training.
+
+Supports optional FP8 E4M3FN / INT8 explicit Q/DQ quantization on residual convolutions,
+1x1-conv SE export, variable batch sizes down to min_batch, and per-(slot, bucket) CUDA
+Graph capture (automatically invalidated & lazily recaptured on refit).
 
 Outputs raw fp16 policy logits (skipping the 4672-wide softmax on GPU; Rust computes softmax over
 only the legal moves, which is mathematically identical and avoids fp16 underflow).
@@ -16,7 +20,8 @@ import torch
 import torch.nn as nn
 
 from .checkpoint_manager import clean_state_dict
-from .neural_network import NUM_INPUT_PLANES, build_net
+from .neural_network import NUM_INPUT_PLANES, build_net, expand_bitboards_into
+from .quantization import export_quantized_onnx, load_weights_compat
 
 
 class _LogitsNet(nn.Module):
@@ -29,16 +34,26 @@ class _LogitsNet(nn.Module):
         return self.net(x, return_logits=True)
 
 
+def compute_trt_min_batch(config):
+    """Minimum batch size in the TRT optimization profile (small enough for dedup/playout-cap tails)."""
+    max_batch = config["num_actors"] * config["games_per_actor"]
+    return max(1, min(64, max_batch))
+
+
 def compute_trt_opt_batch(config):
     """Choose the TensorRT optimization-profile batch size to stay L2-resident on the GPU."""
     gpa, actors = config["games_per_actor"], config["num_actors"]
     max_batch = actors * gpa
+    min_batch = compute_trt_min_batch(config)
     override = config.get("trt_opt_batch")
     if override:
-        return max(gpa, min(max_batch, int(override)))
+        return max(min_batch, min(max_batch, int(override)))
     # Keep ~2 activation tensors (current + residual) inside L2 (~36 MB target on 72 MB RTX 4090 L2)
     width = config.get("tf_dim", 128) if config.get("arch") == "transformer" else config["num_filters"]
-    bytes_per_pos = max(1, width * 64 * 2)  # fp16 activations
+    quant_mode = config.get("quant_mode", "none") or "none"
+    # FP8/INT8 halves residual activation bytes, though SE/stem/heads stay FP16; keep L2-safe 2048 default
+    elem_bytes = 2
+    bytes_per_pos = max(1, width * 64 * elem_bytes)
     target_actors = max(1, min(actors, (36_000_000 // bytes_per_pos) // max(1, gpa)))
     # With depth>=2 pipelining we never want opt_batch == max_batch when num_actors >= 2
     if actors >= 2:
@@ -63,7 +78,24 @@ def _export_onnx(wrapped_cpu, dummy_cpu):
     return buf.getvalue()
 
 
-def _build(trt, log, onnx_bytes, cache, min_batch, opt_batch, max_batch, refit=True):
+def export_onnx_for_config(net_cpu, wrapped_cpu, dummy_cpu, config):
+    """Export CPU network to ONNX bytes matching config's quant_mode and se_conv1x1."""
+    quant_mode = config.get("quant_mode", "none") or "none"
+    se_conv1x1 = bool(config.get("se_conv1x1", False))
+    arch = config.get("arch", "resnet")
+    if arch == "resnet":
+        return export_quantized_onnx(
+            net_cpu,
+            dummy_cpu,
+            quant_mode=quant_mode,
+            se_conv1x1=se_conv1x1,
+            weight_per_channel=config.get("quant_weight_per_channel"),
+        )
+    return _export_onnx(wrapped_cpu, dummy_cpu)
+
+
+def _build(trt, log, onnx_bytes, cache, min_batch, opt_batch, max_batch, refit=True,
+           quant_mode="none", opt_level=3):
     builder = trt.Builder(log)
     network = builder.create_network(0)
     parser = trt.OnnxParser(network, log)
@@ -74,8 +106,14 @@ def _build(trt, log, onnx_bytes, cache, min_batch, opt_batch, max_batch, refit=T
     network.get_output(0).dtype = trt.float16
     cfg = builder.create_builder_config()
     cfg.set_flag(trt.BuilderFlag.FP16)
+    if quant_mode == "fp8":
+        cfg.set_flag(trt.BuilderFlag.FP8)
+    elif quant_mode == "int8":
+        cfg.set_flag(trt.BuilderFlag.INT8)
     if refit:
         cfg.set_flag(trt.BuilderFlag.REFIT)
+    if hasattr(cfg, "builder_optimization_level") and opt_level is not None:
+        cfg.builder_optimization_level = int(opt_level)
     cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     cfg.set_timing_cache(cache, ignore_mismatch=False)
     profile = builder.create_optimization_profile()
@@ -93,7 +131,7 @@ def _build(trt, log, onnx_bytes, cache, min_batch, opt_batch, max_batch, refit=T
 
 
 def builder_process(config, request_queue, result_queue, cache_path):
-    """Builds the initial refittable fp16 engine once, then exports ONNX on CPU for fast refits."""
+    """Builds the initial refittable engine once, then exports ONNX on CPU for fast refits."""
     import tensorrt as trt
 
     torch.set_num_threads(2)
@@ -103,8 +141,11 @@ def builder_process(config, request_queue, result_queue, cache_path):
     dummy = torch.zeros(16, NUM_INPUT_PLANES, 8, 8, dtype=torch.float32)
 
     gpa, actors = config["games_per_actor"], config["num_actors"]
+    min_batch = compute_trt_min_batch(config)
     opt_batch = compute_trt_opt_batch(config)
-    shapes = (gpa, opt_batch, actors * gpa)
+    shapes = (min_batch, opt_batch, actors * gpa)
+    quant_mode = config.get("quant_mode", "none") or "none"
+    opt_level = int(config.get("trt_opt_level", 3))
     cache = None
     built_once = False
 
@@ -127,14 +168,23 @@ def builder_process(config, request_queue, result_queue, cache_path):
 
         t0 = time.perf_counter()
         try:
-            net_cpu.load_state_dict(clean_state_dict(state_dict))
-            onnx_bytes = _export_onnx(wrapped, dummy)
+            load_weights_compat(net_cpu, clean_state_dict(state_dict))
+            onnx_bytes = export_onnx_for_config(net_cpu, wrapped, dummy, config)
             if not built_once or force_rebuild:
                 if cache is None:
                     cache = trt.Builder(log).create_builder_config().create_timing_cache(
                         open(cache_path, "rb").read() if os.path.exists(cache_path) else b""
                     )
-                engine = _build(trt, log, onnx_bytes, cache, *shapes, refit=True)
+                engine = _build(
+                    trt,
+                    log,
+                    onnx_bytes,
+                    cache,
+                    *shapes,
+                    refit=True,
+                    quant_mode=quant_mode,
+                    opt_level=opt_level,
+                )
                 os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
                 with open(cache_path + ".tmp", "wb") as f:
                     f.write(cache.serialize())
@@ -142,14 +192,14 @@ def builder_process(config, request_queue, result_queue, cache_path):
                 built_once = True
                 result_queue.put(("engine", engine, time.perf_counter() - t0))
             else:
-                # Subsequent updates: pure CPU ONNX export (~250ms), zero GPU contention!
+                # Subsequent updates: pure CPU ONNX export (~200ms), zero GPU contention!
                 result_queue.put(("refit", onnx_bytes, time.perf_counter() - t0))
         except Exception as e:
             result_queue.put(("error", f"{type(e).__name__}: {e}", time.perf_counter() - t0))
 
 
 class TrtRunner:
-    """Runs a refittable fp16 engine on a given CUDA stream, writing into preallocated output buffers."""
+    """Runs a refittable TRT engine on a given CUDA stream, with optional CUDA Graph capture."""
     def __init__(self, engine_bytes, max_rows, device):
         import tensorrt as trt
 
@@ -163,16 +213,26 @@ class TrtRunner:
             max_rows, self.engine.get_tensor_shape("policy")[1], dtype=pol_dtype, device=device
         )
         self.value = torch.empty(max_rows, 1, dtype=torch.float32, device=device)
+        self._graphs = {}
+        self._graph_pool = torch.cuda.graph_pool_handle() if torch.cuda.is_available() else None
+        self.cudagraph_disabled = False
+
+    def invalidate_graphs(self):
+        """Drop captured CUDA graphs (required after TensorRT engine refit)."""
+        self._graphs.clear()
 
     def refit(self, onnx_bytes):
-        """Update all engine weights in place (~70 ms) from ONNX bytes."""
+        """Update all engine weights (and Q/DQ scales) in place (~70 ms) from ONNX bytes."""
         refitter = self._trt.Refitter(self.engine, self._log)
         parser = self._trt.OnnxParserRefitter(refitter, self._log)
         if not parser.refit_from_bytes(onnx_bytes):
             return False
         if refitter.get_missing_weights():
             return False
-        return bool(refitter.refit_cuda_engine())
+        ok = bool(refitter.refit_cuda_engine())
+        if ok:
+            self.invalidate_graphs()
+        return ok
 
     def __call__(self, x, stream):
         """x: (rows, planes, 8, 8) contiguous float16 on GPU. Returns views of the output buffers."""
@@ -184,3 +244,73 @@ class TrtRunner:
         if not self.ctx.execute_async_v3(stream.cuda_stream):
             raise RuntimeError("TensorRT execution failed")
         return self.policy[:rows], self.value[:rows]
+
+    def run_slot_graph(self, slot_id, bucket_rows, gpu_bb, gpu_feats, gpu_idx, gpu_pol, gpu_val, stream,
+                       capture_lock=None):
+        """Execute (bitboard expand + TRT + legal-move gather + value copy) as a single CUDA graph.
+
+        Lazily captures on first call per (slot_id, bucket_rows) after warmup, then replays in a
+        single launch. Automatically falls back to eager execution if capture is unsupported.
+        """
+        if self.cudagraph_disabled:
+            return False
+
+        key = (slot_id, bucket_rows)
+        graph = self._graphs.get(key)
+        if graph is not None:
+            with torch.cuda.stream(stream):
+                graph.replay()
+            return True
+
+        from contextlib import nullcontext
+        lock_ctx = capture_lock if capture_lock is not None else nullcontext()
+        try:
+            bb_s = gpu_bb[:bucket_rows]
+            feats_s = gpu_feats[:bucket_rows]
+            idx_s = gpu_idx[:bucket_rows]
+            pol_s = gpu_pol[:bucket_rows]
+            val_s = gpu_val[:bucket_rows]
+
+            # Warmup eagerly so TRT finalizes shape setup and Triton/PyTorch allocate kernels before capture
+            with torch.cuda.stream(stream):
+                expand_bitboards_into(bb_s, feats_s)
+                p, v = self(feats_s, stream)
+                idx_l = idx_s.long()
+                if p.dtype == torch.float16:
+                    torch.gather(p, 1, idx_l, out=pol_s)
+                else:
+                    pol_s.copy_(torch.gather(p, 1, idx_l).half())
+                val_s.copy_(v.float().view(-1))
+            stream.synchronize()
+
+            with lock_ctx:
+                # Ensure TRT shape & tensor addresses are bound BEFORE entering stream capture
+                self.ctx.set_input_shape("x", tuple(feats_s.shape))
+                self.ctx.set_tensor_address("x", feats_s.data_ptr())
+                self.ctx.set_tensor_address("policy", self.policy.data_ptr())
+                self.ctx.set_tensor_address("value", self.value.data_ptr())
+                p_view = self.policy[:bucket_rows]
+                v_view = self.value[:bucket_rows]
+
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(
+                    g, pool=self._graph_pool, stream=stream, capture_error_mode="thread_local"
+                ):
+                    expand_bitboards_into(bb_s, feats_s)
+                    if not self.ctx.execute_async_v3(stream.cuda_stream):
+                        raise RuntimeError("TensorRT execution failed during CUDA graph capture")
+                    idx_l = idx_s.long()
+                    if p_view.dtype == torch.float16:
+                        torch.gather(p_view, 1, idx_l, out=pol_s)
+                    else:
+                        pol_s.copy_(torch.gather(p_view, 1, idx_l).half())
+                    val_s.copy_(v_view.float().view(-1))
+
+            self._graphs[key] = g
+            # Warmup already populated pol_s and val_s for this batch; no redundant replay needed
+            return True
+        except Exception as e:
+            self.cudagraph_disabled = True
+            self._graphs.clear()
+            print(f"[Inference] TRT CUDA graph capture disabled (falling back to eager): {e}", flush=True)
+            return False

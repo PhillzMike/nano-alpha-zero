@@ -101,26 +101,37 @@ class Evaluator:
             self.policy[:n] = 1.0 / POLICY_SIZE
             self.value[:n] = np.tanh((mine - theirs) / 5.0)
         else:
+            dev = next(self.net.parameters()).device
             with torch.no_grad():
-                p, v = self.net(torch.from_numpy(feats).cuda(), output_policy_in_prob=True)
+                p, v = self.net(torch.from_numpy(feats).to(dev), output_policy_in_prob=True)
             self.policy[:n] = p.cpu().numpy()
             self.value[:n] = v.float().cpu().numpy().ravel()
         return self.policy, self.value
 
 
-def load_net(path):
-    sd = torch.load(path, map_location="cuda")
+def load_net(path, device=None, quant_mode="none"):
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    sd = torch.load(path, map_location=device, weights_only=False)
     sd = sd.get("model_state_dict", sd)
     sd = {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
-    # The architecture is read off the weights: SE layers, policy head type and head widths
+    # The architecture is read off the weights: per-block SE layers, policy head type and head widths
     num_filters = sd["initial_conv.weight"].shape[0]
     num_blocks = len({k.split(".")[1] for k in sd if k.startswith("residual_blocks.")})
+    se_blocks = {int(k.split(".")[1]) for k in sd if ".se." in k}
     conv_head = "policy_out.weight" in sd
-    net = AlphaZeroNet(num_residual_blocks=num_blocks, num_filters=num_filters,
-                       se=any(".se." in k for k in sd), policy_head="conv" if conv_head else "fc",
-                       policy_channels=2 if conv_head else sd["policy_conv.weight"].shape[0],
-                       value_channels=sd["value_conv.weight"].shape[0]).cuda().eval()
-    net.load_state_dict(sd)
+    net = AlphaZeroNet(
+        num_residual_blocks=num_blocks,
+        num_filters=num_filters,
+        se=bool(se_blocks),
+        se_blocks=se_blocks,
+        quant_mode=quant_mode,
+        policy_head="conv" if conv_head else "fc",
+        policy_channels=2 if conv_head else sd["policy_conv.weight"].shape[0],
+        value_channels=sd["value_conv.weight"].shape[0],
+    ).to(device).eval()
+    from .quantization import load_weights_compat
+    load_weights_compat(net, sd)
     return net
 
 

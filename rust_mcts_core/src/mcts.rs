@@ -10,6 +10,8 @@ use pyo3::types::{PyList, PyTuple};
 use rand::thread_rng;
 use rand_distr::{Dirichlet, Distribution, Gumbel};
 use rayon::prelude::*;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::sync::Mutex;
 
@@ -17,6 +19,216 @@ use std::sync::Mutex;
 const MIN_PRIOR: f32 = 1e-8;
 // Most legal moves in any chess position is 218.
 pub const MAX_LEGAL_MOVES: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EvalKey {
+    board: Board,
+    move_count: u16,
+    halfmove_clock: u16,
+}
+
+#[inline]
+fn eval_key_hash(st: &NodeState) -> u64 {
+    let mut h = st.hash ^ ((st.move_count as u64) << 16) ^ ((st.halfmove_clock as u64) << 32);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d049bb133111eb);
+    h ^ (h >> 31)
+}
+
+/// Fast pre-hashed key wrapper for per-batch deduplication without SipHash overhead.
+#[derive(Clone, Copy, Eq)]
+struct PreHashedKey {
+    hash: u64,
+    key: EvalKey,
+}
+
+impl PartialEq for PreHashedKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.key == other.key
+    }
+}
+
+impl std::hash::Hash for PreHashedKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, _bytes: &[u8]) {}
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+type DedupMap = HashMap<PreHashedKey, usize, BuildHasherDefault<IdentityHasher>>;
+
+struct EvalCacheSlot {
+    generation: u32,
+    hash: u64,
+    key: EvalKey,
+    value: f32,
+    priors: Vec<f32>,
+}
+
+/// 2-way set-associative neural network evaluation cache keyed by exact (Board, move_count,
+/// halfmove_clock). Supports O(1) generation-tag invalidation when model weights refit,
+/// and reuses slot Vec<f32> buffers to avoid allocations after warmup.
+struct EvalCache {
+    enabled: bool,
+    set_mask: usize,
+    entries: Vec<EvalCacheSlot>,
+    victim: Vec<u8>,
+    generation: u32,
+    model_version: i32,
+    hits: u64,
+    dedup_hits: u64,
+    nn_evals: u64,
+    clears: u64,
+}
+
+impl EvalCache {
+    fn new(size: usize) -> Self {
+        if size == 0 {
+            return Self {
+                enabled: false,
+                set_mask: 0,
+                entries: Vec::new(),
+                victim: Vec::new(),
+                generation: 1,
+                model_version: i32::MIN,
+                hits: 0,
+                dedup_hits: 0,
+                nn_evals: 0,
+                clears: 0,
+            };
+        }
+        let num_sets = (size / 2).max(1).next_power_of_two();
+        let total_slots = num_sets * 2;
+        let default_key = EvalKey {
+            board: Board::default(),
+            move_count: 0,
+            halfmove_clock: 0,
+        };
+        let mut entries = Vec::with_capacity(total_slots);
+        for _ in 0..total_slots {
+            entries.push(EvalCacheSlot {
+                generation: 0,
+                hash: 0,
+                key: default_key,
+                value: 0.0,
+                priors: Vec::new(),
+            });
+        }
+        Self {
+            enabled: true,
+            set_mask: num_sets - 1,
+            entries,
+            victim: vec![0u8; num_sets],
+            generation: 1,
+            model_version: i32::MIN,
+            hits: 0,
+            dedup_hits: 0,
+            nn_evals: 0,
+            clears: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.clears += 1;
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            for slot in &mut self.entries {
+                slot.generation = 0;
+            }
+            self.generation = 1;
+        }
+    }
+
+    #[inline]
+    fn sync_version(&mut self, version: i32) {
+        if !self.enabled {
+            return;
+        }
+        if self.model_version == i32::MIN {
+            self.model_version = version;
+        } else if self.model_version != version {
+            self.model_version = version;
+            self.clear();
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, hash: u64, key: &EvalKey) -> Option<usize> {
+        if !self.enabled {
+            return None;
+        }
+        let base = ((hash as usize) & self.set_mask) << 1;
+        let g = self.generation;
+        let s0 = &self.entries[base];
+        if s0.generation == g && s0.hash == hash && s0.key == *key {
+            return Some(base);
+        }
+        let s1 = &self.entries[base + 1];
+        if s1.generation == g && s1.hash == hash && s1.key == *key {
+            return Some(base + 1);
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, hash: u64, key: EvalKey, value: f32, priors: &[f32]) {
+        if !self.enabled {
+            return;
+        }
+        let set_idx = (hash as usize) & self.set_mask;
+        let base = set_idx << 1;
+        let g = self.generation;
+        let target = if self.entries[base].generation == g
+            && self.entries[base].hash == hash
+            && self.entries[base].key == key
+        {
+            base
+        } else if self.entries[base + 1].generation == g
+            && self.entries[base + 1].hash == hash
+            && self.entries[base + 1].key == key
+        {
+            base + 1
+        } else if self.entries[base].generation != g {
+            base
+        } else if self.entries[base + 1].generation != g {
+            base + 1
+        } else {
+            let way = (self.victim[set_idx] & 1) as usize;
+            self.victim[set_idx] ^= 1;
+            base + way
+        };
+        let slot = &mut self.entries[target];
+        slot.generation = g;
+        slot.hash = hash;
+        slot.key = key;
+        slot.value = value;
+        slot.priors.clear();
+        slot.priors.extend_from_slice(priors);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct NodeState {
@@ -80,6 +292,10 @@ pub struct Node {
 struct SearchTree {
     nodes: Vec<Node>,
     root_history: Vec<u64>,
+    sim_budget: u32,
+    gumbel_scale: f32,
+    max_considered: usize,
+    table_idx: usize,
 }
 
 struct EvaluatorProtocol {
@@ -87,6 +303,7 @@ struct EvaluatorProtocol {
     features_view: Option<PyObject>,
     legal_index_view: Option<PyObject>,
     max_legal_view: Option<PyObject>,
+    model_version_view: Option<PyObject>,
     returns_logits: bool,
 }
 
@@ -100,6 +317,7 @@ impl EvaluatorProtocol {
         };
         let legal_index_view = nn_evaluator.getattr(py, "legal_index_view").ok();
         let max_legal_view = nn_evaluator.getattr(py, "max_legal_view").ok();
+        let model_version_view = nn_evaluator.getattr(py, "model_version_view").ok();
         let returns_logits = nn_evaluator
             .getattr(py, "returns_logits")
             .and_then(|v| v.extract::<bool>(py))
@@ -109,8 +327,20 @@ impl EvaluatorProtocol {
             features_view,
             legal_index_view,
             max_legal_view,
+            model_version_view,
             returns_logits,
         })
+    }
+
+    fn read_model_version(&self, py: Python) -> PyResult<Option<i32>> {
+        if let Some(view) = &self.model_version_view {
+            let arr: PyReadonlyArrayDyn<i32> = view.extract(py)?;
+            let slice = arr.as_slice()?;
+            if !slice.is_empty() {
+                return Ok(Some(slice[0]));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -126,14 +356,28 @@ pub struct MCTS {
     pub max_num_considered_actions: usize,
     // Multiplier on the root Gumbel noise; 0.0 gives deterministic play.
     pub gumbel_scale: f32,
+    pub dedup_batch: bool,
     // Node arenas reused across searches (one per board) to avoid reallocating them.
     tree_pool: Mutex<Vec<SearchTree>>,
+    // Optional per-actor NN evaluation cache (auto-invalidated on model_version increment).
+    eval_cache: Mutex<EvalCache>,
 }
 
 #[pymethods]
 impl MCTS {
     #[new]
-    #[pyo3(signature = (c_puct = 1.41, dirichlet_epsilon = 0.3, dirichlet_alpha = 0.25, use_gumbel = false, c_visit = 50.0, c_scale = 0.1, max_num_considered_actions = 16, gumbel_scale = 1.0))]
+    #[pyo3(signature = (
+        c_puct = 1.41,
+        dirichlet_epsilon = 0.3,
+        dirichlet_alpha = 0.25,
+        use_gumbel = false,
+        c_visit = 50.0,
+        c_scale = 0.1,
+        max_num_considered_actions = 16,
+        gumbel_scale = 1.0,
+        eval_cache_size = 0,
+        dedup_batch = false,
+    ))]
     pub fn new(
         c_puct: f32,
         dirichlet_epsilon: f32,
@@ -143,6 +387,8 @@ impl MCTS {
         c_scale: f32,
         max_num_considered_actions: usize,
         gumbel_scale: f32,
+        eval_cache_size: usize,
+        dedup_batch: bool,
     ) -> Self {
         Self {
             c_puct,
@@ -153,8 +399,28 @@ impl MCTS {
             c_scale,
             max_num_considered_actions: max_num_considered_actions.max(1),
             gumbel_scale,
+            dedup_batch,
             tree_pool: Mutex::new(Vec::new()),
+            eval_cache: Mutex::new(EvalCache::new(eval_cache_size)),
         }
+    }
+
+    /// Returns (cache_hits, dedup_hits, nn_evals, cache_clears).
+    pub fn cache_stats(&self) -> (u64, u64, u64, u64) {
+        let c = self.eval_cache.lock().unwrap();
+        (c.hits, c.dedup_hits, c.nn_evals, c.clears)
+    }
+
+    pub fn reset_cache_stats(&self) {
+        let mut c = self.eval_cache.lock().unwrap();
+        c.hits = 0;
+        c.dedup_hits = 0;
+        c.nn_evals = 0;
+        c.clears = 0;
+    }
+
+    pub fn clear_cache(&self) {
+        self.eval_cache.lock().unwrap().clear();
     }
 
     /// Returns the improved policy targets, shape (batch, POLICY_SIZE).
@@ -165,7 +431,7 @@ impl MCTS {
         num_sims: u32,
         nn_evaluator: PyObject,
     ) -> PyResult<PyObject> {
-        let trees = self.run(py, boards, num_sims, &nn_evaluator)?;
+        let trees = self.run(py, boards, num_sims, &nn_evaluator, None, None, None)?;
         let policies = self.policies_to_numpy(py, &trees);
         self.release_trees(trees);
         policies
@@ -174,14 +440,28 @@ impl MCTS {
     /// Like `search_with_actions`, but returns the targets sparsely as flat arrays:
     /// (indices int16, probabilities f32, offsets int64 of length batch+1, actions).
     /// Board i's nonzero entries are indices[offsets[i]:offsets[i+1]].
+    /// Optional per-board `sim_budgets`, `gumbel_scales`, and `max_considered_per_board`
+    /// enable KataGo-style playout cap randomization in a single batched search.
+    #[pyo3(signature = (boards, num_sims, nn_evaluator, sim_budgets = None, gumbel_scales = None, max_considered_per_board = None))]
     pub fn search_sparse(
         &self,
         py: Python,
         boards: &PyList,
         num_sims: u32,
         nn_evaluator: PyObject,
+        sim_budgets: Option<Vec<u32>>,
+        gumbel_scales: Option<Vec<f32>>,
+        max_considered_per_board: Option<Vec<usize>>,
     ) -> PyResult<(PyObject, PyObject, PyObject, Vec<usize>)> {
-        let trees = self.run(py, boards, num_sims, &nn_evaluator)?;
+        let trees = self.run(
+            py,
+            boards,
+            num_sims,
+            &nn_evaluator,
+            sim_budgets.as_deref(),
+            gumbel_scales.as_deref(),
+            max_considered_per_board.as_deref(),
+        )?;
         let per_tree: Vec<(Vec<(usize, f32)>, usize)> = trees
             .par_iter()
             .map(|tree| (self.root_policy(&tree.nodes), self.select_action(&tree.nodes)))
@@ -214,14 +494,26 @@ impl MCTS {
 
     /// Returns (policy targets, chosen policy indices). With Gumbel this is the
     /// sequential-halving winner; with PUCT it is the most visited root child.
+    #[pyo3(signature = (boards, num_sims, nn_evaluator, sim_budgets = None, gumbel_scales = None, max_considered_per_board = None))]
     pub fn search_with_actions(
         &self,
         py: Python,
         boards: &PyList,
         num_sims: u32,
         nn_evaluator: PyObject,
+        sim_budgets: Option<Vec<u32>>,
+        gumbel_scales: Option<Vec<f32>>,
+        max_considered_per_board: Option<Vec<usize>>,
     ) -> PyResult<(PyObject, Vec<usize>)> {
-        let trees = self.run(py, boards, num_sims, &nn_evaluator)?;
+        let trees = self.run(
+            py,
+            boards,
+            num_sims,
+            &nn_evaluator,
+            sim_budgets.as_deref(),
+            gumbel_scales.as_deref(),
+            max_considered_per_board.as_deref(),
+        )?;
         let actions: Vec<usize> = trees
             .par_iter()
             .map(|tree| self.select_action(&tree.nodes))
@@ -233,6 +525,7 @@ impl MCTS {
 }
 
 enum LeafOutcome {
+    Skipped,
     Ongoing(usize, usize, Vec<ChessMove>),
     Terminal(usize, usize, f32, bool), // (tree_idx, leaf_idx, reward, newly_discovered)
 }
@@ -244,13 +537,63 @@ impl MCTS {
         boards: &PyList,
         num_sims: u32,
         nn_evaluator: &PyObject,
+        sim_budgets: Option<&[u32]>,
+        gumbel_scales: Option<&[f32]>,
+        max_considered_per_board: Option<&[usize]>,
     ) -> PyResult<Vec<SearchTree>> {
         let batch_size = boards.len();
+        if let Some(b) = sim_budgets {
+            if b.len() != batch_size {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "sim_budgets length {} != boards length {}",
+                    b.len(),
+                    batch_size
+                )));
+            }
+        }
+        if let Some(g) = gumbel_scales {
+            if g.len() != batch_size {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "gumbel_scales length {} != boards length {}",
+                    g.len(),
+                    batch_size
+                )));
+            }
+        }
+        if let Some(m) = max_considered_per_board {
+            if m.len() != batch_size {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "max_considered_per_board length {} != boards length {}",
+                    m.len(),
+                    batch_size
+                )));
+            }
+        }
+
         let proto = EvaluatorProtocol::from_evaluator(py, nn_evaluator)?;
         let mut pool = std::mem::take(&mut *self.tree_pool.lock().unwrap());
+        let mut table_keys: Vec<(usize, u32)> = Vec::new();
+        let mut tables: Vec<Vec<Vec<u32>>> = Vec::new();
+        let mut max_sims: u32 = 0;
+
         let mut trees: Vec<SearchTree> = (0..batch_size)
             .map(|i| {
                 let board: PyRef<PyChessBoard> = boards.get_item(i)?.extract()?;
+                let budget = sim_budgets.map_or(num_sims, |b| b[i]);
+                let g_scale = gumbel_scales.map_or(self.gumbel_scale, |g| g[i]);
+                let max_c = max_considered_per_board
+                    .map_or(self.max_num_considered_actions, |m| m[i].max(1));
+                max_sims = max_sims.max(budget);
+
+                let key = (max_c, budget);
+                let table_idx = if let Some(pos) = table_keys.iter().position(|&k| k == key) {
+                    pos
+                } else {
+                    table_keys.push(key);
+                    tables.push(considered_visits_table(max_c, budget as usize));
+                    tables.len() - 1
+                };
+
                 let root = Node {
                     state: Some(NodeState::from_py_board(&board)),
                     player: board.turn(),
@@ -266,31 +609,29 @@ impl MCTS {
                     terminal_value: None,
                 };
                 let mut st = pool.pop().unwrap_or_else(|| SearchTree {
-                    nodes: Vec::with_capacity(num_sims as usize * 50 + 1),
+                    nodes: Vec::with_capacity(budget as usize * 50 + 1),
                     root_history: Vec::with_capacity(16),
+                    sim_budget: budget,
+                    gumbel_scale: g_scale,
+                    max_considered: max_c,
+                    table_idx,
                 });
                 st.nodes.clear();
                 st.nodes.push(root);
                 st.root_history.clear();
                 st.root_history.extend_from_slice(&board.position_history);
+                st.sim_budget = budget;
+                st.gumbel_scale = g_scale;
+                st.max_considered = max_c;
+                st.table_idx = table_idx;
                 Ok(st)
             })
             .collect::<PyResult<Vec<_>>>()?;
 
-        let considered_table =
-            considered_visits_table(self.max_num_considered_actions, num_sims as usize);
-
-        // Root evaluation + expansion, then num_sims simulations.
-        self.batch_process(py, &mut trees, nn_evaluator, &proto, None, &considered_table)?;
-        for sim in 0..num_sims as usize {
-            self.batch_process(
-                py,
-                &mut trees,
-                nn_evaluator,
-                &proto,
-                Some(sim),
-                &considered_table,
-            )?;
+        // Root evaluation + expansion, then up to max_sims simulations.
+        self.batch_process(py, &mut trees, nn_evaluator, &proto, None, &tables)?;
+        for sim in 0..max_sims as usize {
+            self.batch_process(py, &mut trees, nn_evaluator, &proto, Some(sim), &tables)?;
         }
         Ok(trees)
     }
@@ -385,17 +726,24 @@ impl MCTS {
         nn_evaluator: &PyObject,
         proto: &EvaluatorProtocol,
         sim: Option<usize>,
-        considered_table: &[Vec<u32>],
+        considered_tables: &[Vec<Vec<u32>>],
     ) -> PyResult<()> {
         let is_root_expansion = sim.is_none();
         let sim_idx = sim.unwrap_or(0);
 
-        // Fuse selection + leaf status/movegen in a single parallel pass over trees.
+        // Fuse selection + leaf status/movegen in a single parallel pass over active trees.
         let leaves: Vec<LeafOutcome> = trees
             .par_iter_mut()
             .enumerate()
             .map(|(tree_idx, tree)| {
-                let leaf_idx = self.selection(&mut tree.nodes, sim_idx, considered_table);
+                if let Some(s) = sim {
+                    if s >= tree.sim_budget as usize {
+                        return LeafOutcome::Skipped;
+                    }
+                }
+                let table = &considered_tables[tree.table_idx];
+                let max_c = tree.max_considered;
+                let leaf_idx = self.selection(&mut tree.nodes, sim_idx, table, max_c);
                 if let Some(reward) = tree.nodes[leaf_idx].terminal_value {
                     return LeafOutcome::Terminal(tree_idx, leaf_idx, reward, false);
                 }
@@ -423,12 +771,37 @@ impl MCTS {
             })
             .collect();
 
-        let mut nn_batch: Vec<(usize, usize, Vec<ChessMove>)> = Vec::with_capacity(trees.len());
+        // Dispatch terminal leaves immediately, look up EvalCache hits, and deduplicate misses.
+        let mut cache_guard = self.eval_cache.lock().unwrap();
+        let cache_enabled = cache_guard.enabled;
+        if cache_enabled {
+            if let Some(ver) = proto.read_model_version(py)? {
+                cache_guard.sync_version(ver);
+            }
+        }
+
+        let mut cache_hit_data: Vec<Option<(usize, usize, Vec<ChessMove>)>> = if cache_enabled {
+            (0..trees.len()).map(|_| None).collect()
+        } else {
+            Vec::new()
+        };
+        let mut any_cache_hit = false;
+
+        // miss_leaves: (tree_idx, leaf_idx, legal, unique_idx)
+        let mut miss_leaves: Vec<(usize, usize, Vec<ChessMove>, usize)> =
+            Vec::with_capacity(trees.len());
+        // unique_misses: (rep_tree_idx, rep_leaf_idx, key, hash, rep_miss_idx)
+        let mut unique_misses: Vec<(usize, usize, EvalKey, u64, usize)> =
+            Vec::with_capacity(trees.len());
+        let mut dedup_map: DedupMap = if self.dedup_batch {
+            HashMap::with_capacity_and_hasher(trees.len(), BuildHasherDefault::default())
+        } else {
+            HashMap::with_hasher(BuildHasherDefault::default())
+        };
+
         for outcome in leaves {
             match outcome {
-                LeafOutcome::Ongoing(tree_idx, leaf_idx, legal) => {
-                    nn_batch.push((tree_idx, leaf_idx, legal));
-                }
+                LeafOutcome::Skipped => {}
                 LeafOutcome::Terminal(tree_idx, leaf_idx, reward, newly_discovered) => {
                     let nodes = &mut trees[tree_idx].nodes;
                     if newly_discovered {
@@ -437,30 +810,104 @@ impl MCTS {
                     }
                     self.backpropagation(nodes, leaf_idx, reward);
                 }
+                LeafOutcome::Ongoing(tree_idx, leaf_idx, legal) => {
+                    let st = trees[tree_idx].nodes[leaf_idx].state.unwrap();
+                    let key = EvalKey {
+                        board: st.board,
+                        move_count: st.move_count,
+                        halfmove_clock: st.halfmove_clock,
+                    };
+                    let hash = if cache_enabled || self.dedup_batch {
+                        eval_key_hash(&st)
+                    } else {
+                        0
+                    };
+
+                    if cache_enabled {
+                        if let Some(slot_idx) = cache_guard.lookup(hash, &key) {
+                            if cache_guard.entries[slot_idx].priors.len() == legal.len() {
+                                cache_guard.hits += 1;
+                                cache_hit_data[tree_idx] = Some((leaf_idx, slot_idx, legal));
+                                any_cache_hit = true;
+                                continue;
+                            }
+                        }
+                    }
+
+                    if self.dedup_batch {
+                        let pk = PreHashedKey { hash, key };
+                        if let Some(&u) = dedup_map.get(&pk) {
+                            miss_leaves.push((tree_idx, leaf_idx, legal, u));
+                        } else {
+                            let u = unique_misses.len();
+                            let rep_miss_idx = miss_leaves.len();
+                            dedup_map.insert(pk, u);
+                            miss_leaves.push((tree_idx, leaf_idx, legal, u));
+                            unique_misses.push((tree_idx, leaf_idx, key, hash, rep_miss_idx));
+                        }
+                    } else {
+                        let u = unique_misses.len();
+                        let rep_miss_idx = miss_leaves.len();
+                        miss_leaves.push((tree_idx, leaf_idx, legal, u));
+                        unique_misses.push((tree_idx, leaf_idx, key, hash, rep_miss_idx));
+                    }
+                }
             }
         }
 
-        if !nn_batch.is_empty() {
+        // Expand cache hits in parallel while borrowing cache.entries read-only (zero Vec clones).
+        if any_cache_hit {
+            let entries = &cache_guard.entries;
+            trees.par_iter_mut().zip(cache_hit_data).try_for_each(
+                |(tree, hit_opt)| -> PyResult<()> {
+                    if let Some((leaf_idx, slot_idx, legal)) = hit_opt {
+                        let slot = &entries[slot_idx];
+                        let n_legal = legal.len();
+                        let mut probs = [0.0f32; MAX_LEGAL_MOVES];
+                        probs[..n_legal].copy_from_slice(&slot.priors[..n_legal]);
+                        let g_scale = tree.gumbel_scale;
+                        let nodes = &mut tree.nodes;
+                        self.expansion(
+                            nodes,
+                            leaf_idx,
+                            legal,
+                            &mut probs[..n_legal],
+                            is_root_expansion,
+                            true,
+                            g_scale,
+                        )?;
+                        nodes[leaf_idx].raw_value = slot.value;
+                        self.backpropagation(nodes, leaf_idx, slot.value);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        // Release cache lock before calling into Python nn_evaluator.
+        drop(cache_guard);
+
+        if !unique_misses.is_empty() {
+            let max_n_legal = unique_misses
+                .iter()
+                .map(|u| miss_leaves[u.4].2.len())
+                .max()
+                .unwrap_or(1)
+                .max(1);
             let batch_max_legal = if proto.max_legal_view.is_some() {
-                nn_batch
-                    .iter()
-                    .map(|(_, _, l)| l.len())
-                    .max()
-                    .unwrap_or(1)
-                    .max(1)
+                max_n_legal
             } else {
                 MAX_LEGAL_MOVES
             };
 
-            // Fill the SHM buffers directly in parallel
+            // Fill the SHM buffers directly in parallel for unique misses only.
             {
                 if let Some(view) = &proto.bitboard_view {
                     let mut bb_array: PyReadwriteArrayDyn<i64> = view.extract(py)?;
                     let bb_slice = bb_array.as_slice_mut()?;
                     bb_slice
                         .par_chunks_mut(BITBOARD_WORDS)
-                        .zip(&nn_batch)
-                        .for_each(|(target, (tree_idx, leaf_idx, _))| {
+                        .zip(&unique_misses)
+                        .for_each(|(target, (tree_idx, leaf_idx, _, _, _))| {
                             let st = trees[*tree_idx].nodes[*leaf_idx].state.unwrap();
                             target.copy_from_slice(&to_bitboards_from_parts(
                                 &st.board,
@@ -474,8 +921,8 @@ impl MCTS {
 
                     shm_slice
                         .par_chunks_mut(NUM_INPUT_PLANES * BOARD_SIZE)
-                        .zip(&nn_batch)
-                        .for_each(|(target, (tree_idx, leaf_idx, _))| {
+                        .zip(&unique_misses)
+                        .for_each(|(target, (tree_idx, leaf_idx, _, _, _))| {
                             let st = trees[*tree_idx].nodes[*leaf_idx].state.unwrap();
                             let planes = to_feature_planes_f16_from_parts(
                                 &st.board,
@@ -501,9 +948,10 @@ impl MCTS {
                     let idx_slice = idx_array.as_slice_mut()?;
                     idx_slice
                         .par_chunks_mut(MAX_LEGAL_MOVES)
-                        .zip(&nn_batch)
-                        .for_each(|(target, (tree_idx, leaf_idx, legal))| {
+                        .zip(&unique_misses)
+                        .for_each(|(target, (tree_idx, leaf_idx, _, _, rep_miss_idx))| {
                             let player = trees[*tree_idx].nodes[*leaf_idx].player;
+                            let legal = &miss_leaves[*rep_miss_idx].2;
                             for (j, mv) in legal.iter().enumerate() {
                                 target[j] = move_to_index(mv, player) as i16;
                             }
@@ -514,10 +962,10 @@ impl MCTS {
                 }
             }
 
-            // Call the SharedMemoryChannel with the batch size
-            let result_obj = nn_evaluator.call1(py, (nn_batch.len(),))?;
+            // Call the evaluator with only the unique miss count.
+            let n_unique = unique_misses.len();
+            let result_obj = nn_evaluator.call1(py, (n_unique,))?;
 
-            // The result is (policy_view, value_view) from SHM
             let result_tuple: &PyTuple = result_obj.as_ref(py).downcast()?;
             let policies_array: PyReadonlyArrayDyn<half::f16> =
                 result_tuple.get_item(0)?.extract()?;
@@ -529,39 +977,84 @@ impl MCTS {
             let returns_logits = proto.returns_logits && compact;
             let stride = if compact { MAX_LEGAL_MOVES } else { POLICY_SIZE };
 
-            let mut expansion_data: Vec<Option<(&[half::f16], f32, usize, Vec<ChessMove>)>> =
+            // Normalize unique policies once in parallel (exact f32 softmax/renormalization).
+            let mut norm_probs = vec![0.0f32; n_unique * max_n_legal];
+            let norm_vals: Vec<f32> = values_slice[..n_unique].to_vec();
+            norm_probs
+                .par_chunks_mut(max_n_legal)
+                .enumerate()
+                .for_each(|(u, dst)| {
+                    let (tree_idx, leaf_idx, _, _, rep_miss_idx) = unique_misses[u];
+                    let legal = &miss_leaves[rep_miss_idx].2;
+                    let n_legal = legal.len();
+                    let policy = &policies_slice[u * stride..(u + 1) * stride];
+                    if compact {
+                        for j in 0..n_legal {
+                            dst[j] = policy[j].to_f32();
+                        }
+                        if returns_logits && n_legal > 0 {
+                            softmax_in_place(&mut dst[..n_legal]);
+                        }
+                    } else {
+                        let player = trees[tree_idx].nodes[leaf_idx].player;
+                        for (j, mv) in legal.iter().enumerate() {
+                            dst[j] = policy[move_to_index(mv, player)].to_f32();
+                        }
+                    }
+                    if !returns_logits && n_legal > 0 {
+                        let sum: f32 = dst[..n_legal].iter().sum();
+                        if sum > 0.0 {
+                            for p in &mut dst[..n_legal] {
+                                *p /= sum;
+                            }
+                        } else {
+                            let uniform = 1.0 / n_legal as f32;
+                            dst[..n_legal].fill(uniform);
+                        }
+                    }
+                });
+
+            // Record stats and insert unique results into EvalCache (re-checking model_version).
+            {
+                let mut cache_guard = self.eval_cache.lock().unwrap();
+                cache_guard.nn_evals += n_unique as u64;
+                cache_guard.dedup_hits += (miss_leaves.len() - n_unique) as u64;
+                if cache_guard.enabled {
+                    if let Some(ver) = proto.read_model_version(py)? {
+                        cache_guard.sync_version(ver);
+                    }
+                    for (u, &(_, _, key, hash, rep_miss_idx)) in unique_misses.iter().enumerate() {
+                        let n_legal = miss_leaves[rep_miss_idx].2.len();
+                        let priors = &norm_probs[u * max_n_legal..u * max_n_legal + n_legal];
+                        cache_guard.insert(hash, key, norm_vals[u], priors);
+                    }
+                }
+            }
+
+            let mut expansion_data: Vec<Option<(usize, Vec<ChessMove>, usize)>> =
                 (0..trees.len()).map(|_| None).collect();
-            for (i, (tree_idx, leaf_idx, legal)) in nn_batch.into_iter().enumerate() {
-                let policy_chunk = &policies_slice[i * stride..(i + 1) * stride];
-                expansion_data[tree_idx] = Some((policy_chunk, values_slice[i], leaf_idx, legal));
+            for (tree_idx, leaf_idx, legal, u) in miss_leaves {
+                expansion_data[tree_idx] = Some((leaf_idx, legal, u));
             }
 
             trees.par_iter_mut().zip(expansion_data).try_for_each(
                 |(tree, data_opt)| -> PyResult<()> {
-                    if let Some((policy, value, leaf_idx, legal)) = data_opt {
-                        let nodes = &mut tree.nodes;
-                        let player = nodes[leaf_idx].player;
+                    if let Some((leaf_idx, legal, u)) = data_opt {
                         let n_legal = legal.len();
                         let mut probs = [0.0f32; MAX_LEGAL_MOVES];
-                        if compact {
-                            for j in 0..n_legal {
-                                probs[j] = policy[j].to_f32();
-                            }
-                            if returns_logits && n_legal > 0 {
-                                softmax_in_place(&mut probs[..n_legal]);
-                            }
-                        } else {
-                            for (j, mv) in legal.iter().enumerate() {
-                                probs[j] = policy[move_to_index(mv, player)].to_f32();
-                            }
-                        }
+                        probs[..n_legal]
+                            .copy_from_slice(&norm_probs[u * max_n_legal..u * max_n_legal + n_legal]);
+                        let value = norm_vals[u];
+                        let g_scale = tree.gumbel_scale;
+                        let nodes = &mut tree.nodes;
                         self.expansion(
                             nodes,
                             leaf_idx,
                             legal,
                             &mut probs[..n_legal],
                             is_root_expansion,
-                            returns_logits,
+                            true,
+                            g_scale,
                         )?;
                         nodes[leaf_idx].raw_value = value;
                         self.backpropagation(nodes, leaf_idx, value);
@@ -579,6 +1072,7 @@ impl MCTS {
         tree: &mut Vec<Node>,
         sim_idx: usize,
         considered_table: &[Vec<u32>],
+        max_considered: usize,
     ) -> usize {
         let mut current_idx = 0;
         loop {
@@ -592,7 +1086,7 @@ impl MCTS {
             }
 
             current_idx = if self.use_gumbel && current_idx == 0 {
-                self.gumbel_root_child(tree, sim_idx, considered_table)
+                self.gumbel_root_child(tree, sim_idx, considered_table, max_considered)
             } else {
                 self.get_best_child(tree, current_idx)
             };
@@ -615,6 +1109,7 @@ impl MCTS {
         legal_move_probs: &mut [f32],
         add_dirichlet_noise: bool,
         already_normalized: bool,
+        tree_gumbel_scale: f32,
     ) -> PyResult<()> {
         if !already_normalized {
             let sum_legal_probs: f32 = legal_move_probs.iter().sum();
@@ -628,7 +1123,12 @@ impl MCTS {
             }
         }
 
-        if add_dirichlet_noise && !self.use_gumbel && legal_moves.len() > 1 {
+        if add_dirichlet_noise
+            && !self.use_gumbel
+            && self.dirichlet_epsilon > 0.0
+            && tree_gumbel_scale > 0.0
+            && legal_moves.len() > 1
+        {
             let dirichlet =
                 Dirichlet::new_with_size(self.dirichlet_alpha, legal_moves.len()).unwrap();
             let samples = dirichlet.sample(&mut thread_rng());
@@ -640,7 +1140,7 @@ impl MCTS {
         let first_child = tree.len();
         let parent_player = tree[leaf_idx].player;
         let child_player = parent_player.opponent();
-        let sample_gumbel = self.use_gumbel && leaf_idx == 0 && self.gumbel_scale > 0.0;
+        let sample_gumbel = self.use_gumbel && leaf_idx == 0 && tree_gumbel_scale > 0.0;
         let gumbel_dist = if sample_gumbel {
             Some(Gumbel::new(0.0, 1.0).unwrap())
         } else {
@@ -656,7 +1156,7 @@ impl MCTS {
         for (j, mv) in legal_moves.into_iter().enumerate() {
             let prior = legal_move_probs[j];
             let gumbel_noise = if let (Some(g), Some(r)) = (gumbel_dist, rng.as_mut()) {
-                self.gumbel_scale * (g.sample(r) as f32).clamp(-20.0, 20.0)
+                tree_gumbel_scale * (g.sample(r) as f32).clamp(-20.0, 20.0)
             } else {
                 0.0
             };
@@ -731,9 +1231,10 @@ impl MCTS {
         tree: &[Node],
         sim_idx: usize,
         considered_table: &[Vec<u32>],
+        max_considered: usize,
     ) -> usize {
         let children = tree[0].children.clone().unwrap();
-        let num_considered = self.max_num_considered_actions.min(children.len());
+        let num_considered = max_considered.min(children.len());
         let schedule = &considered_table[num_considered];
         let considered_visit = schedule[sim_idx.min(schedule.len() - 1)];
         let mut completed_q = [0.0f32; MAX_LEGAL_MOVES];
@@ -957,6 +1458,10 @@ mod tests {
                 terminal_value: None,
             }],
             root_history: py_board.position_history.clone(),
+            sim_budget: 32,
+            gumbel_scale: 0.0,
+            max_considered: 16,
+            table_idx: 0,
         };
         let moves = ["g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6", "f3g1", "f6g8"];
         let mut curr = 0usize;
@@ -1012,5 +1517,89 @@ mod tests {
                 assert_eq!(decoded, mv, "roundtrip mismatch for {} in {}", mv, fen);
             }
         }
+    }
+
+    #[test]
+    fn eval_cache_lookup_insert_and_version_invalidation() {
+        let mut cache = EvalCache::new(64);
+        let b0 = Board::default();
+        let st0 = NodeState {
+            board: b0,
+            hash: b0.get_hash(),
+            move_count: 0,
+            halfmove_clock: 0,
+        };
+        let st1 = NodeState {
+            board: b0,
+            hash: b0.get_hash(),
+            move_count: 2,
+            halfmove_clock: 2,
+        };
+        let k0 = EvalKey {
+            board: st0.board,
+            move_count: st0.move_count,
+            halfmove_clock: st0.halfmove_clock,
+        };
+        let k1 = EvalKey {
+            board: st1.board,
+            move_count: st1.move_count,
+            halfmove_clock: st1.halfmove_clock,
+        };
+        let h0 = eval_key_hash(&st0);
+        let h1 = eval_key_hash(&st1);
+
+        cache.sync_version(1);
+        assert!(cache.lookup(h0, &k0).is_none());
+        cache.insert(h0, k0, 0.25, &[0.6, 0.4]);
+        let idx0 = cache.lookup(h0, &k0).expect("must hit k0");
+        assert_eq!(cache.entries[idx0].value, 0.25);
+        assert_eq!(cache.entries[idx0].priors, vec![0.6, 0.4]);
+        // Same board with different move_count/halfmove_clock must NOT collide!
+        assert!(cache.lookup(h1, &k1).is_none());
+        cache.insert(h1, k1, -0.5, &[0.2, 0.8]);
+        let idx1 = cache.lookup(h1, &k1).expect("must hit k1");
+        assert_eq!(cache.entries[idx1].value, -0.5);
+
+        // Same version must keep entries; new version invalidates in O(1).
+        cache.sync_version(1);
+        assert!(cache.lookup(h0, &k0).is_some());
+        cache.sync_version(2);
+        assert_eq!(cache.clears, 1);
+        assert!(cache.lookup(h0, &k0).is_none());
+        assert!(cache.lookup(h1, &k1).is_none());
+    }
+
+    #[test]
+    fn eval_cache_two_way_associativity_and_replacement() {
+        // 1 set with 2 ways -> holds 2 entries with same set index, 3rd evicts one.
+        let mut cache = EvalCache::new(2);
+        let b = Board::default();
+        let make = |mc: u16| {
+            let st = NodeState {
+                board: b,
+                hash: b.get_hash(),
+                move_count: mc,
+                halfmove_clock: 0,
+            };
+            let key = EvalKey {
+                board: st.board,
+                move_count: mc,
+                halfmove_clock: 0,
+            };
+            (eval_key_hash(&st), key)
+        };
+        let (h0, k0) = make(0);
+        let (h1, k1) = make(1);
+        let (h2, k2) = make(2);
+        cache.insert(h0, k0, 0.1, &[0.5, 0.5]);
+        cache.insert(h1, k1, 0.2, &[0.3, 0.7]);
+        assert!(cache.lookup(h0, &k0).is_some());
+        assert!(cache.lookup(h1, &k1).is_some());
+        cache.insert(h2, k2, 0.3, &[0.9, 0.1]);
+        assert!(cache.lookup(h2, &k2).is_some());
+        // Exactly one of k0/k1 survived alongside k2.
+        let survived =
+            (cache.lookup(h0, &k0).is_some() as usize) + (cache.lookup(h1, &k1).is_some() as usize);
+        assert_eq!(survived, 1);
     }
 }

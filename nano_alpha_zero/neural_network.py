@@ -147,13 +147,23 @@ def canonicalize(x):
 
 class SqueezeExcitation(nn.Module):
     """Leela-style SE: global-average-pool the board, then a per-channel scale and bias.
-    Gives every block a summary of the whole board in one step."""
-    def __init__(self, num_filters, ratio=4):
+    Gives every block a summary of the whole board in one step.
+
+    `conv1x1=True` expresses the exact same math (same fc1/fc2 weights, 100% checkpoint
+    compatible) via 4D AvgPool2d(8) + 1x1 Conv2d to avoid 4D<->2D layout reformats in TRT.
+    """
+    def __init__(self, num_filters, ratio=4, conv1x1=False):
         super().__init__()
         self.fc1 = nn.Linear(num_filters, num_filters // ratio)
         self.fc2 = nn.Linear(num_filters // ratio, 2 * num_filters)
+        self.conv1x1 = conv1x1
 
     def forward(self, x):
+        if self.conv1x1:
+            s = F.avg_pool2d(x, kernel_size=8)
+            s = F.relu(F.conv2d(s, self.fc1.weight[:, :, None, None], self.fc1.bias))
+            w, b = F.conv2d(s, self.fc2.weight[:, :, None, None], self.fc2.bias).chunk(2, dim=1)
+            return x * torch.sigmoid(w) + b
         w, b = self.fc2(F.relu(self.fc1(x.mean((2, 3))))).chunk(2, dim=1)
         return x * torch.sigmoid(w)[..., None, None] + b[..., None, None]
 
@@ -162,20 +172,40 @@ class ResidualBlock(nn.Module):
     """
     A standard residual block used in ResNets.
     It contains two convolutional layers with batch normalization and ReLU activation,
-    optionally followed by squeeze-excitation before the skip connection.
+    optionally followed by squeeze-excitation before the skip connection, and optional
+    QAT fake-quantization (FP8 E4M3FN or INT8) on the two 3x3 convolutions.
     """
-    def __init__(self, num_filters, se=False):
+    def __init__(self, num_filters, se=False, se_conv1x1=False, quant_mode="none",
+                 weight_per_channel=None):
         super(ResidualBlock, self).__init__()
         self.conv1 = nn.Conv2d(num_filters, num_filters, kernel_size=3, stride=1, padding=1, bias=False)
         self.bn1 = nn.BatchNorm2d(num_filters)
         self.conv2 = nn.Conv2d(num_filters, num_filters, kernel_size=3, stride=1, padding=1, bias=False)
         self.bn2 = nn.BatchNorm2d(num_filters)
-        self.se = SqueezeExcitation(num_filters) if se else None
+        self.se = SqueezeExcitation(num_filters, conv1x1=se_conv1x1) if se else None
+        self.quant_mode = quant_mode or "none"
+        self.weight_per_channel = (self.quant_mode == "int8") if weight_per_channel is None else bool(weight_per_channel)
+        if self.quant_mode != "none":
+            from .quantization import ActFakeQuant
+            self.act_q1 = ActFakeQuant(self.quant_mode)
+            self.act_q2 = ActFakeQuant(self.quant_mode)
+        else:
+            self.act_q1 = None
+            self.act_q2 = None
 
     def forward(self, x):
         residual = x
-        out = F.relu(self.bn1(self.conv1(x)))
-        out = self.bn2(self.conv2(out))
+        if self.quant_mode != "none":
+            from .quantization import fake_quant_weight
+            x_q = self.act_q1(x)
+            w1_q = fake_quant_weight(self.conv1.weight, self.quant_mode, per_channel=self.weight_per_channel)
+            out = F.relu(self.bn1(F.conv2d(x_q, w1_q, self.conv1.bias, padding=1)))
+            out_q = self.act_q2(out)
+            w2_q = fake_quant_weight(self.conv2.weight, self.quant_mode, per_channel=self.weight_per_channel)
+            out = self.bn2(F.conv2d(out_q, w2_q, self.conv2.bias, padding=1))
+        else:
+            out = F.relu(self.bn1(self.conv1(x)))
+            out = self.bn2(self.conv2(out))
         if self.se is not None:
             out = self.se(out)
         out += residual # The skip connection
@@ -190,20 +220,41 @@ class AlphaZeroNet(nn.Module):
     2. A value head that outputs a single value for the board state.
     """
     def __init__(self, num_residual_blocks=10, num_filters=256, se=False, policy_head="fc",
-                 policy_channels=2, value_channels=1):
+                 policy_channels=2, value_channels=1, se_every=1, se_blocks=None,
+                 se_conv1x1=False, quant_mode="none", quant_weight_per_channel=None):
         super(AlphaZeroNet, self).__init__()
         self.policy_head = policy_head
         # The conv head predicts each from-square's moves at that square, so it needs the board in
         # the move encoding's frame. The fc head (and old checkpoints) keep the raw orientation.
         self.canonical = policy_head == "conv"
-        
+        self.quant_mode = quant_mode or "none"
+        self.se_every = max(1, int(se_every))
+        self.se_conv1x1 = bool(se_conv1x1)
+
         # --- The "Body" of the Network ---
         # Initial convolutional block
         self.initial_conv = nn.Conv2d(NUM_INPUT_PLANES, num_filters, kernel_size=3, stride=1, padding=1, bias=False)
         self.initial_bn = nn.BatchNorm2d(num_filters)
-        
+
         # Stack of residual blocks
-        self.residual_blocks = nn.ModuleList([ResidualBlock(num_filters, se) for _ in range(num_residual_blocks)])
+        if se_blocks is not None:
+            se_set = set(se_blocks)
+            block_has_se = [i in se_set for i in range(num_residual_blocks)]
+        elif se:
+            block_has_se = [((i + 1) % self.se_every == 0) for i in range(num_residual_blocks)]
+        else:
+            block_has_se = [False] * num_residual_blocks
+
+        self.residual_blocks = nn.ModuleList([
+            ResidualBlock(
+                num_filters,
+                se=has_se,
+                se_conv1x1=self.se_conv1x1,
+                quant_mode=self.quant_mode,
+                weight_per_channel=quant_weight_per_channel,
+            )
+            for has_se in block_has_se
+        ])
         
         # --- The Policy Head ---
         if policy_head == "conv":
@@ -279,7 +330,8 @@ class TransformerNet(nn.Module):
         return policy, value
 
 
-ARCH_KEYS = ("arch", "num_residual_blocks", "num_filters", "se", "policy_head", "policy_channels",
+ARCH_KEYS = ("arch", "num_residual_blocks", "num_filters", "se", "se_every", "se_conv1x1",
+             "quant_mode", "quant_weight_per_channel", "policy_head", "policy_channels",
              "value_channels", "tf_layers", "tf_dim", "tf_heads")
 
 
@@ -287,9 +339,18 @@ def build_net(config):
     """Network described by a training config (missing keys mean the original 6x64-style ResNet)."""
     if config.get("arch", "resnet") == "transformer":
         return TransformerNet(config.get("tf_layers", 8), config.get("tf_dim", 128), config.get("tf_heads", 8))
-    return AlphaZeroNet(num_residual_blocks=config["num_residual_blocks"], num_filters=config["num_filters"],
-                        se=config.get("se", False), policy_head=config.get("policy_head", "fc"),
-                        policy_channels=config.get("policy_channels", 2), value_channels=config.get("value_channels", 1))
+    return AlphaZeroNet(
+        num_residual_blocks=config["num_residual_blocks"],
+        num_filters=config["num_filters"],
+        se=config.get("se", False),
+        se_every=config.get("se_every", 1),
+        se_conv1x1=config.get("se_conv1x1", False),
+        quant_mode=config.get("quant_mode", "none"),
+        quant_weight_per_channel=config.get("quant_weight_per_channel"),
+        policy_head=config.get("policy_head", "fc"),
+        policy_channels=config.get("policy_channels", 2),
+        value_channels=config.get("value_channels", 1),
+    )
 
 
 if __name__ == '__main__':
