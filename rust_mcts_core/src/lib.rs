@@ -1,11 +1,13 @@
 use crate::chess_board::{GameStatus, PyChessBoard, Player};
 use crate::mcts::MCTS;
 use crate::move_encoding::{index_to_move, move_to_index, POLICY_SIZE};
+use crate::uci_search::UciSearch;
 use pyo3::prelude::*;
 
 pub mod chess_board;
 pub mod mcts;
 pub mod move_encoding;
+pub mod uci_search;
 
 #[pyfunction]
 fn get_move_uci_from_index(board: &PyChessBoard, index: usize) -> Option<String> {
@@ -90,6 +92,7 @@ fn rust_mcts_core_py(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<GameStatus>()?;
     m.add_class::<Player>()?;
     m.add_class::<MCTS>()?;
+    m.add_class::<UciSearch>()?;
     m.add_function(wrap_pyfunction!(get_move_uci_from_index, m)?)?;
     m.add_function(wrap_pyfunction!(batched_select_move, m)?)?;
 

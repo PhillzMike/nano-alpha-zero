@@ -314,3 +314,123 @@ class TrtRunner:
             self._graphs.clear()
             print(f"[Inference] TRT CUDA graph capture disabled (falling back to eager): {e}", flush=True)
             return False
+
+
+def detect_checkpoint_quant_mode(state_dict):
+    """Infer whether a checkpoint contains calibrated QAT activation scales."""
+    for k in state_dict:
+        if ".act_q1.amax" in k or ".act_q2.amax" in k:
+            return "int8"
+    return "none"
+
+
+def build_or_load_play_engine(
+    ckpt_path: str,
+    plan_path: str = None,
+    min_batch: int = 1,
+    opt_batch: int = 32,
+    max_batch: int = 64,
+    quant_mode: str = "auto",
+    se_conv1x1: bool = True,
+    opt_level: int = 5,
+):
+    """Build (once) or load a serialized TensorRT `.plan` engine for low-latency single-game play.
+
+    Uses `refit=False` for maximum TensorRT kernel fusion and persists the compiled `.plan`
+    next to the checkpoint (keyed by checkpoint mtime/size + build settings) so subsequent
+    UCI startups load in ~0.4s instead of rebuilding.
+    """
+    import json
+    import tensorrt as trt
+    from .tactics_check import load_net
+
+    ckpt_abs = os.path.abspath(ckpt_path)
+    st = os.stat(ckpt_abs)
+
+    resolved_quant = quant_mode
+    if resolved_quant == "auto":
+        raw_sd = torch.load(ckpt_abs, map_location="cpu", weights_only=False)
+        raw_sd = raw_sd.get("model_state_dict", raw_sd) if isinstance(raw_sd, dict) else raw_sd
+        resolved_quant = detect_checkpoint_quant_mode(clean_state_dict(raw_sd))
+        del raw_sd
+
+    if plan_path is None:
+        base, _ = os.path.splitext(ckpt_abs)
+        tag = f"{resolved_quant}{'_c1' if se_conv1x1 else ''}_b{min_batch}-{opt_batch}-{max_batch}_L{opt_level}"
+        plan_path = f"{base}.{tag}.trt.plan"
+    meta_path = plan_path + ".meta.json"
+
+    expected_meta = {
+        "ckpt_size": int(st.st_size),
+        "ckpt_mtime_ns": int(st.st_mtime_ns),
+        "min_batch": int(min_batch),
+        "opt_batch": int(opt_batch),
+        "max_batch": int(max_batch),
+        "quant_mode": resolved_quant,
+        "se_conv1x1": bool(se_conv1x1),
+        "opt_level": int(opt_level),
+        "trt_version": getattr(trt, "__version__", "unknown"),
+    }
+
+    if os.path.exists(plan_path) and os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r") as f:
+                saved = json.load(f)
+            if saved == expected_meta:
+                with open(plan_path, "rb") as f:
+                    return f.read(), plan_path, False, resolved_quant
+        except Exception:
+            pass
+
+    net_cpu = load_net(ckpt_abs, device="cpu", quant_mode=resolved_quant).float().eval()
+    dummy = torch.zeros(max(1, min(16, max_batch)), NUM_INPUT_PLANES, 8, 8, dtype=torch.float32)
+    onnx_bytes = export_quantized_onnx(
+        net_cpu,
+        dummy,
+        quant_mode=resolved_quant,
+        se_conv1x1=se_conv1x1,
+        weight_per_channel=(resolved_quant == "int8"),
+    )
+    del net_cpu
+
+    log = trt.Logger(trt.Logger.ERROR)
+    timing_cache_path = os.path.join(
+        os.path.dirname(plan_path) or ".",
+        f"trt_play_timing_{resolved_quant}{'_c1' if se_conv1x1 else ''}.cache",
+    )
+    cache = trt.Builder(log).create_builder_config().create_timing_cache(
+        open(timing_cache_path, "rb").read() if os.path.exists(timing_cache_path) else b""
+    )
+    engine_bytes = _build(
+        trt,
+        log,
+        onnx_bytes,
+        cache,
+        min_batch=min_batch,
+        opt_batch=opt_batch,
+        max_batch=max_batch,
+        refit=False,
+        quant_mode=resolved_quant,
+        opt_level=opt_level,
+    )
+
+    os.makedirs(os.path.dirname(plan_path) or ".", exist_ok=True)
+    tmp_plan = f"{plan_path}.tmp.{os.getpid()}"
+    with open(tmp_plan, "wb") as f:
+        f.write(engine_bytes)
+    os.replace(tmp_plan, plan_path)
+
+    tmp_meta = f"{meta_path}.tmp.{os.getpid()}"
+    with open(tmp_meta, "w") as f:
+        json.dump(expected_meta, f, indent=2)
+    os.replace(tmp_meta, meta_path)
+
+    try:
+        tmp_tc = f"{timing_cache_path}.tmp.{os.getpid()}"
+        with open(tmp_tc, "wb") as f:
+            f.write(cache.serialize())
+        os.replace(tmp_tc, timing_cache_path)
+    except Exception:
+        pass
+
+    return engine_bytes, plan_path, True, resolved_quant

@@ -21,14 +21,14 @@ const MIN_PRIOR: f32 = 1e-8;
 pub const MAX_LEGAL_MOVES: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct EvalKey {
-    board: Board,
-    move_count: u16,
-    halfmove_clock: u16,
+pub(crate) struct EvalKey {
+    pub(crate) board: Board,
+    pub(crate) move_count: u16,
+    pub(crate) halfmove_clock: u16,
 }
 
 #[inline]
-fn eval_key_hash(st: &NodeState) -> u64 {
+pub(crate) fn eval_key_hash(st: &NodeState) -> u64 {
     let mut h = st.hash ^ ((st.move_count as u64) << 16) ^ ((st.halfmove_clock as u64) << 32);
     h ^= h >> 30;
     h = h.wrapping_mul(0xbf58476d1ce4e5b9);
@@ -39,9 +39,9 @@ fn eval_key_hash(st: &NodeState) -> u64 {
 
 /// Fast pre-hashed key wrapper for per-batch deduplication without SipHash overhead.
 #[derive(Clone, Copy, Eq)]
-struct PreHashedKey {
-    hash: u64,
-    key: EvalKey,
+pub(crate) struct PreHashedKey {
+    pub(crate) hash: u64,
+    pub(crate) key: EvalKey,
 }
 
 impl PartialEq for PreHashedKey {
@@ -59,7 +59,7 @@ impl std::hash::Hash for PreHashedKey {
 }
 
 #[derive(Default)]
-struct IdentityHasher(u64);
+pub(crate) struct IdentityHasher(u64);
 
 impl Hasher for IdentityHasher {
     #[inline]
@@ -74,34 +74,34 @@ impl Hasher for IdentityHasher {
     }
 }
 
-type DedupMap = HashMap<PreHashedKey, usize, BuildHasherDefault<IdentityHasher>>;
+pub(crate) type DedupMap = HashMap<PreHashedKey, usize, BuildHasherDefault<IdentityHasher>>;
 
-struct EvalCacheSlot {
-    generation: u32,
-    hash: u64,
-    key: EvalKey,
-    value: f32,
-    priors: Vec<f32>,
+pub(crate) struct EvalCacheSlot {
+    pub(crate) generation: u32,
+    pub(crate) hash: u64,
+    pub(crate) key: EvalKey,
+    pub(crate) value: f32,
+    pub(crate) priors: Vec<f32>,
 }
 
 /// 2-way set-associative neural network evaluation cache keyed by exact (Board, move_count,
 /// halfmove_clock). Supports O(1) generation-tag invalidation when model weights refit,
 /// and reuses slot Vec<f32> buffers to avoid allocations after warmup.
-struct EvalCache {
-    enabled: bool,
+pub(crate) struct EvalCache {
+    pub(crate) enabled: bool,
     set_mask: usize,
-    entries: Vec<EvalCacheSlot>,
+    pub(crate) entries: Vec<EvalCacheSlot>,
     victim: Vec<u8>,
     generation: u32,
     model_version: i32,
-    hits: u64,
-    dedup_hits: u64,
-    nn_evals: u64,
-    clears: u64,
+    pub(crate) hits: u64,
+    pub(crate) dedup_hits: u64,
+    pub(crate) nn_evals: u64,
+    pub(crate) clears: u64,
 }
 
 impl EvalCache {
-    fn new(size: usize) -> Self {
+    pub(crate) fn new(size: usize) -> Self {
         if size == 0 {
             return Self {
                 enabled: false,
@@ -148,7 +148,7 @@ impl EvalCache {
     }
 
     #[inline]
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         if !self.enabled {
             return;
         }
@@ -176,7 +176,7 @@ impl EvalCache {
     }
 
     #[inline]
-    fn lookup(&self, hash: u64, key: &EvalKey) -> Option<usize> {
+    pub(crate) fn lookup(&self, hash: u64, key: &EvalKey) -> Option<usize> {
         if !self.enabled {
             return None;
         }
@@ -194,7 +194,7 @@ impl EvalCache {
     }
 
     #[inline]
-    fn insert(&mut self, hash: u64, key: EvalKey, value: f32, priors: &[f32]) {
+    pub(crate) fn insert(&mut self, hash: u64, key: EvalKey, value: f32, priors: &[f32]) {
         if !self.enabled {
             return;
         }
@@ -231,16 +231,16 @@ impl EvalCache {
 }
 
 #[derive(Clone, Copy)]
-struct NodeState {
-    board: Board,
-    hash: u64,
-    move_count: u16,
-    halfmove_clock: u16,
+pub(crate) struct NodeState {
+    pub(crate) board: Board,
+    pub(crate) hash: u64,
+    pub(crate) move_count: u16,
+    pub(crate) halfmove_clock: u16,
 }
 
 impl NodeState {
     #[inline]
-    fn from_py_board(b: &PyChessBoard) -> Self {
+    pub(crate) fn from_py_board(b: &PyChessBoard) -> Self {
         Self {
             hash: b.board.get_hash(),
             board: b.board,
@@ -250,7 +250,7 @@ impl NodeState {
     }
 
     #[inline]
-    fn make_child(&self, mv: ChessMove) -> Self {
+    pub(crate) fn make_child(&self, mv: ChessMove) -> Self {
         let is_pawn_move = self.board.piece_on(mv.get_source()) == Some(Piece::Pawn);
         let is_capture = self.board.color_on(mv.get_dest()).is_some();
         let new_board = self.board.make_move_new(mv);
@@ -298,17 +298,17 @@ struct SearchTree {
     table_idx: usize,
 }
 
-struct EvaluatorProtocol {
-    bitboard_view: Option<PyObject>,
-    features_view: Option<PyObject>,
-    legal_index_view: Option<PyObject>,
-    max_legal_view: Option<PyObject>,
-    model_version_view: Option<PyObject>,
-    returns_logits: bool,
+pub(crate) struct EvaluatorProtocol {
+    pub(crate) bitboard_view: Option<PyObject>,
+    pub(crate) features_view: Option<PyObject>,
+    pub(crate) legal_index_view: Option<PyObject>,
+    pub(crate) max_legal_view: Option<PyObject>,
+    pub(crate) model_version_view: Option<PyObject>,
+    pub(crate) returns_logits: bool,
 }
 
 impl EvaluatorProtocol {
-    fn from_evaluator(py: Python, nn_evaluator: &PyObject) -> PyResult<Self> {
+    pub(crate) fn from_evaluator(py: Python, nn_evaluator: &PyObject) -> PyResult<Self> {
         let bitboard_view = nn_evaluator.getattr(py, "bitboard_view").ok();
         let features_view = if bitboard_view.is_none() {
             Some(nn_evaluator.getattr(py, "features_view")?)
@@ -1369,7 +1369,7 @@ fn argmax_by(children: Range<usize>, score: impl Fn(usize, usize) -> f32) -> usi
 }
 
 #[inline]
-fn softmax_in_place(scores: &mut [f32]) {
+pub(crate) fn softmax_in_place(scores: &mut [f32]) {
     let mut max = f32::NEG_INFINITY;
     for &s in scores.iter() {
         if s > max {
