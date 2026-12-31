@@ -18,7 +18,7 @@ use crate::mcts::{
     eval_key_hash, softmax_in_place,
 };
 use crate::move_encoding::{POLICY_SIZE, move_to_index};
-use chess::{Board, ChessMove, Color, MoveGen};
+use chess::{ALL_SQUARES, Board, ChessMove, Color, MoveGen, Piece};
 use numpy::{PyReadonlyArrayDyn, PyReadwriteArrayDyn};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -30,61 +30,141 @@ const TERM_UNKNOWN: u8 = 0;
 const TERM_DRAW: u8 = 1;
 const TERM_CHECKMATE: u8 = 2;
 const MIN_PRIOR: f32 = 1e-8;
+const NO_IDX: u32 = u32::MAX;
+
+#[inline]
+fn pack_move(mv: ChessMove) -> u16 {
+    let src = mv.get_source().to_index() as u16;
+    let dst = mv.get_dest().to_index() as u16;
+    let promo = match mv.get_promotion() {
+        None => 0u16,
+        Some(Piece::Knight) => 1,
+        Some(Piece::Bishop) => 2,
+        Some(Piece::Rook) => 3,
+        Some(Piece::Queen) => 4,
+        Some(_) => 0,
+    };
+    src | (dst << 6) | (promo << 12)
+}
+
+#[inline]
+fn unpack_move(bits: u16) -> ChessMove {
+    let src = ALL_SQUARES[(bits & 63) as usize];
+    let dst = ALL_SQUARES[((bits >> 6) & 63) as usize];
+    let promo = match (bits >> 12) & 7 {
+        1 => Some(Piece::Knight),
+        2 => Some(Piece::Bishop),
+        3 => Some(Piece::Rook),
+        4 => Some(Piece::Queen),
+        _ => None,
+    };
+    ChessMove::new(src, dst, promo)
+}
+
+#[derive(Copy, Clone)]
+struct UciEdge {
+    child: u32,       // NO_IDX until materialized on first selection
+    prior: half::f16, // 2 bytes
+    mv: u16,          // 2 bytes packed ChessMove
+}
+
+impl UciEdge {
+    #[inline]
+    fn new(mv: ChessMove, prior: f32) -> Self {
+        Self {
+            child: NO_IDX,
+            prior: half::f16::from_f32(prior),
+            mv: pack_move(mv),
+        }
+    }
+
+    #[inline]
+    fn prior_f32(&self) -> f32 {
+        self.prior.to_f32()
+    }
+
+    #[inline]
+    fn action(&self) -> ChessMove {
+        unpack_move(self.mv)
+    }
+}
 
 #[derive(Clone)]
 struct UciNode {
-    state: Option<NodeState>,
-    player: Player,
-    prior: f32,
-    log_prior: f32,
-    raw_value: f32,
     value_sum: f64,
+    raw_value: f32,
     visits: u32,
     in_flight: u32,
-    action: Option<ChessMove>,
-    children: Option<Range<usize>>,
-    parent: Option<usize>,
+    state_idx: u32,
+    parent: u32,
+    first_edge: u32,
+    num_edges: u16,
+    player: Player,
     terminal_kind: u8,
 }
 
 impl UciNode {
-    fn new_root(state: NodeState, player: Player) -> Self {
+    fn new_root(player: Player) -> Self {
         Self {
-            state: Some(state),
-            player,
-            prior: 1.0,
-            log_prior: 0.0,
-            raw_value: 0.0,
             value_sum: 0.0,
+            raw_value: 0.0,
             visits: 0,
             in_flight: 0,
-            action: None,
-            children: None,
-            parent: None,
+            state_idx: 0,
+            parent: NO_IDX,
+            first_edge: NO_IDX,
+            num_edges: 0,
+            player,
             terminal_kind: TERM_UNKNOWN,
         }
     }
 
-    fn new_child(player: Player, prior: f32, action: ChessMove, parent: usize) -> Self {
+    fn new_child(player: Player, parent: usize, state_idx: u32) -> Self {
         Self {
-            state: None,
-            player,
-            prior,
-            log_prior: prior.max(MIN_PRIOR).ln(),
-            raw_value: 0.0,
             value_sum: 0.0,
+            raw_value: 0.0,
             visits: 0,
             in_flight: 0,
-            action: Some(action),
-            children: None,
-            parent: Some(parent),
+            state_idx,
+            parent: parent as u32,
+            first_edge: NO_IDX,
+            num_edges: 0,
+            player,
             terminal_kind: TERM_UNKNOWN,
+        }
+    }
+
+    #[inline]
+    fn is_expanded(&self) -> bool {
+        self.first_edge != NO_IDX
+    }
+
+    #[inline]
+    fn edges_range(&self) -> Option<Range<usize>> {
+        if self.first_edge == NO_IDX {
+            None
+        } else {
+            let start = self.first_edge as usize;
+            Some(start..start + self.num_edges as usize)
+        }
+    }
+
+    #[inline]
+    fn parent_idx(&self) -> Option<usize> {
+        if self.parent == NO_IDX {
+            None
+        } else {
+            Some(self.parent as usize)
         }
     }
 }
 
 struct UciTree {
     nodes: Vec<UciNode>,
+    /// Compact 8-byte outgoing edges for expanded nodes.
+    edges: Vec<UciEdge>,
+    /// Out-of-line board states, materialized lazily only for visited nodes.
+    states: Vec<NodeState>,
     /// Position hashes from game start up to and including the current root.
     root_history: Vec<u64>,
     start_fen: String,
@@ -101,10 +181,29 @@ impl UciTree {
             halfmove_clock: 0,
         };
         Self {
-            nodes: vec![UciNode::new_root(st, Player::White)],
+            nodes: vec![UciNode::new_root(Player::White)],
+            edges: Vec::new(),
+            states: vec![st],
             root_history: vec![st.hash],
             start_fen: "startpos".to_string(),
             root_moves: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn node_state(&self, idx: usize) -> NodeState {
+        let s_idx = self.nodes[idx].state_idx;
+        debug_assert!(s_idx != NO_IDX, "node {} state not materialized", idx);
+        self.states[s_idx as usize]
+    }
+
+    #[inline]
+    fn ensure_child_state(&mut self, parent_idx: usize, child_idx: usize, mv: ChessMove) {
+        if self.nodes[child_idx].state_idx == NO_IDX {
+            let pst = self.node_state(parent_idx);
+            let s_idx = self.states.len() as u32;
+            self.states.push(pst.make_child(mv));
+            self.nodes[child_idx].state_idx = s_idx;
         }
     }
 }
@@ -165,12 +264,12 @@ fn find_legal_uci_move(board: &Board, uci: &str) -> Option<ChessMove> {
 
 #[inline]
 fn is_threefold_uci(tree: &UciTree, leaf_idx: usize) -> bool {
-    let target_hash = tree.nodes[leaf_idx].state.unwrap().hash;
+    let target_hash = tree.node_state(leaf_idx).hash;
     let mut count = 0u32;
     let mut curr = leaf_idx;
     loop {
         let node = &tree.nodes[curr];
-        let st = node.state.unwrap();
+        let st = tree.node_state(curr);
         if st.hash == target_hash {
             count += 1;
             if count >= 3 {
@@ -194,7 +293,7 @@ fn is_threefold_uci(tree: &UciTree, leaf_idx: usize) -> bool {
         if st.halfmove_clock == 0 {
             return false;
         }
-        curr = node.parent.unwrap();
+        curr = node.parent_idx().unwrap();
     }
 }
 
@@ -210,7 +309,7 @@ fn add_virtual_loss(nodes: &mut [UciNode], leaf_idx: usize) {
     let mut cur = Some(leaf_idx);
     while let Some(idx) = cur {
         nodes[idx].in_flight += 1;
-        cur = nodes[idx].parent;
+        cur = nodes[idx].parent_idx();
     }
 }
 
@@ -219,7 +318,7 @@ fn remove_virtual_loss(nodes: &mut [UciNode], leaf_idx: usize) {
     let mut cur = Some(leaf_idx);
     while let Some(idx) = cur {
         nodes[idx].in_flight = nodes[idx].in_flight.saturating_sub(1);
-        cur = nodes[idx].parent;
+        cur = nodes[idx].parent_idx();
     }
 }
 
@@ -232,48 +331,78 @@ fn backpropagate(nodes: &mut [UciNode], leaf_idx: usize, value: f32) {
         node.visits += 1;
         node.value_sum += v;
         v = -v;
-        cur = node.parent;
+        cur = node.parent_idx();
     }
 }
 
 /// Compact only the reachable subtree rooted at `new_root_old_idx` into a contiguous BFS arena.
-fn compact_subtree(old_nodes: &[UciNode], new_root_old_idx: usize, root_state: NodeState) -> Vec<UciNode> {
-    let mut new_nodes = Vec::with_capacity((old_nodes[new_root_old_idx].visits as usize).min(65536) + 1);
+/// When `prune_le_visits == 0` (move-advance tree reuse), keeps all visited nodes (`visits > 0`).
+/// When `prune_le_visits > 0` (mid-search GC), protects root + depth-1 children and prunes
+/// depth >= 2 nodes with `visits <= prune_le_visits` by unlinking their edges.
+/// Descendant board states are dropped and re-materialized lazily on visit.
+fn compact_subtree(
+    old_nodes: &[UciNode],
+    old_edges: &[UciEdge],
+    new_root_old_idx: usize,
+    root_state: NodeState,
+    prune_le_visits: u32,
+) -> (Vec<UciNode>, Vec<UciEdge>, Vec<NodeState>) {
+    let cap_hint = (old_nodes[new_root_old_idx].visits as usize).min(old_nodes.len()).min(262_144) + 1;
+    let mut new_nodes = Vec::with_capacity(cap_hint);
+    let mut new_edges = Vec::with_capacity(old_edges.len().min(cap_hint.saturating_mul(32)));
     let mut root_copy = old_nodes[new_root_old_idx].clone();
-    root_copy.state = Some(root_state);
-    root_copy.parent = None;
-    root_copy.action = None;
-    root_copy.prior = 1.0;
+    root_copy.state_idx = 0;
+    root_copy.parent = NO_IDX;
     root_copy.in_flight = 0;
-    root_copy.children = None;
+    root_copy.first_edge = NO_IDX;
+    root_copy.num_edges = 0;
     new_nodes.push(root_copy);
 
-    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
-    queue.push_back((new_root_old_idx, 0));
+    let mut queue: VecDeque<(usize, usize, u16)> = VecDeque::new();
+    queue.push_back((new_root_old_idx, 0, 0));
 
-    while let Some((old_idx, new_idx)) = queue.pop_front() {
-        if let Some(old_range) = old_nodes[old_idx].children.clone() {
-            if old_range.is_empty() {
-                new_nodes[new_idx].children = Some(0..0);
+    while let Some((old_idx, new_idx, depth)) = queue.pop_front() {
+        if let Some(old_erange) = old_nodes[old_idx].edges_range() {
+            if old_erange.is_empty() {
+                new_nodes[new_idx].first_edge = 0;
+                new_nodes[new_idx].num_edges = 0;
                 continue;
             }
-            let first_new = new_nodes.len();
-            new_nodes.reserve(old_range.len());
-            for oc in old_range {
-                let mut child = old_nodes[oc].clone();
-                child.parent = Some(new_idx);
-                child.in_flight = 0;
-                child.children = None;
-                let nc = new_nodes.len();
-                new_nodes.push(child);
-                queue.push_back((oc, nc));
+            let first_new_edge = new_edges.len();
+            let count = old_erange.len();
+            new_edges.reserve(count);
+            for oe in old_erange {
+                let mut edge = old_edges[oe];
+                if edge.child != NO_IDX {
+                    let oc = edge.child as usize;
+                    let keep = if prune_le_visits == 0 {
+                        old_nodes[oc].visits > 0
+                    } else {
+                        depth == 0 || old_nodes[oc].visits > prune_le_visits
+                    };
+                    if keep {
+                        let mut child = old_nodes[oc].clone();
+                        child.state_idx = NO_IDX;
+                        child.parent = new_idx as u32;
+                        child.in_flight = 0;
+                        child.first_edge = NO_IDX;
+                        child.num_edges = 0;
+                        let nc = new_nodes.len();
+                        new_nodes.push(child);
+                        edge.child = nc as u32;
+                        queue.push_back((oc, nc, depth.saturating_add(1)));
+                    } else {
+                        edge.child = NO_IDX;
+                    }
+                }
+                new_edges.push(edge);
             }
-            let end_new = new_nodes.len();
-            new_nodes[new_idx].children = Some(first_new..end_new);
+            new_nodes[new_idx].first_edge = first_new_edge as u32;
+            new_nodes[new_idx].num_edges = count as u16;
         }
     }
 
-    new_nodes
+    (new_nodes, new_edges, vec![root_state])
 }
 
 #[pyclass(name = "UciSearch")]
@@ -300,13 +429,15 @@ pub struct UciSearch {
     pub policy_temperature: f32,
     #[pyo3(get, set)]
     pub double_buffer: bool,
-    #[pyo3(get, set)]
-    pub max_nodes: usize,
+    max_nodes: usize,
+    arena_full: bool,
     tree: UciTree,
     eval_cache: EvalCache,
     max_depth_seen: usize,
     depth_sum: u64,
     depth_samples: u64,
+    gc_count: u64,
+    gc_nodes_freed: u64,
 }
 
 struct AsyncSlotProtocol {
@@ -365,6 +496,8 @@ struct CollectedBatch {
     sims_immediate: u64,
     cache_hits: u64,
     max_n_legal: usize,
+    reserved_edges: usize,
+    arena_full: bool,
 }
 
 #[pymethods]
@@ -383,7 +516,7 @@ impl UciSearch {
         policy_temperature = 1.35,
         double_buffer = true,
         eval_cache_size = 262144,
-        max_nodes = 4000000
+        max_nodes = 2000000
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -414,11 +547,14 @@ impl UciSearch {
             policy_temperature: policy_temperature.max(0.05),
             double_buffer,
             max_nodes,
+            arena_full: false,
             tree: UciTree::new_default(),
             eval_cache: EvalCache::new(eval_cache_size),
             max_depth_seen: 0,
             depth_sum: 0,
             depth_samples: 0,
+            gc_count: 0,
+            gc_nodes_freed: 0,
         }
     }
 
@@ -435,14 +571,37 @@ impl UciSearch {
             .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
     }
 
+    #[getter]
+    pub fn max_nodes(&self) -> usize {
+        self.max_nodes
+    }
+
+    #[setter]
+    pub fn set_max_nodes(&mut self, value: usize) {
+        if value > self.max_nodes {
+            self.arena_full = false;
+        }
+        self.max_nodes = value;
+    }
+
+    pub fn is_arena_full(&self) -> bool {
+        self.arena_full
+    }
+
     pub fn clear_tree(&mut self) {
-        let st = self.tree.nodes[0].state.unwrap();
+        let st = self.tree.node_state(0);
         let player = self.tree.nodes[0].player;
         self.tree.nodes.clear();
-        self.tree.nodes.push(UciNode::new_root(st, player));
+        self.tree.nodes.push(UciNode::new_root(player));
+        self.tree.edges.clear();
+        self.tree.states.clear();
+        self.tree.states.push(st);
+        self.arena_full = false;
         self.max_depth_seen = 0;
         self.depth_sum = 0;
         self.depth_samples = 0;
+        self.gc_count = 0;
+        self.gc_nodes_freed = 0;
     }
 
     pub fn clear_cache(&mut self) {
@@ -451,6 +610,18 @@ impl UciSearch {
 
     pub fn tree_size(&self) -> usize {
         self.tree.nodes.len()
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.tree.edges.len()
+    }
+
+    pub fn state_count(&self) -> usize {
+        self.tree.states.len()
+    }
+
+    pub fn gc_stats(&self) -> (u64, u64) {
+        (self.gc_count, self.gc_nodes_freed)
     }
 
     pub fn cache_stats(&self) -> (u64, u64, u64, u64) {
@@ -463,7 +634,7 @@ impl UciSearch {
     }
 
     pub fn root_legal_moves(&self) -> Vec<String> {
-        let st = self.tree.nodes[0].state.unwrap();
+        let st = self.tree.node_state(0);
         MoveGen::new_legal(&st.board).map(|m| m.to_string()).collect()
     }
 
@@ -496,11 +667,24 @@ impl UciSearch {
         let mut total_hits = 0u64;
 
         for _ in 0..num_batches {
+            if self.arena_full {
+                if self.try_gc_arena() {
+                    self.arena_full = false;
+                } else {
+                    break;
+                }
+            }
             let (s, e, h) = self.step_one_batch(py, bs, &nn_evaluator, &proto)?;
             total_sims += s;
             total_evals += e;
             total_hits += h;
-            if s == 0 && e == 0 {
+            if self.arena_full {
+                if self.try_gc_arena() {
+                    self.arena_full = false;
+                } else {
+                    break;
+                }
+            } else if s == 0 && e == 0 {
                 break;
             }
         }
@@ -518,47 +702,57 @@ impl UciSearch {
             root.raw_value
         };
 
-        let mut best_child: Option<usize> = None;
+        let mut best_edge: Option<usize> = None;
         let mut best_visits = 0u32;
         let mut best_q = f32::NEG_INFINITY;
         let mut second_visits = 0u32;
 
-        if let Some(range) = root.children.clone() {
-            for c in range {
-                let ch = &self.tree.nodes[c];
-                let q = if ch.visits > 0 {
-                    (-ch.value_sum / ch.visits as f64) as f32
+        if let Some(erange) = root.edges_range() {
+            for e in erange {
+                let edge = self.tree.edges[e];
+                let (visits, q) = if edge.child != NO_IDX {
+                    let ch = &self.tree.nodes[edge.child as usize];
+                    let q = if ch.visits > 0 {
+                        (-ch.value_sum / ch.visits as f64) as f32
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                    (ch.visits, q)
                 } else {
-                    f32::NEG_INFINITY
+                    (0, f32::NEG_INFINITY)
                 };
-                if ch.visits > best_visits || (ch.visits == best_visits && q > best_q) {
-                    if best_child.is_some() {
+                if visits > best_visits || (visits == best_visits && q > best_q) {
+                    if best_edge.is_some() {
                         second_visits = second_visits.max(best_visits);
                     }
-                    best_child = Some(c);
-                    best_visits = ch.visits;
+                    best_edge = Some(e);
+                    best_visits = visits;
                     best_q = q;
-                } else if ch.visits > second_visits {
-                    second_visits = ch.visits;
+                } else if visits > second_visits {
+                    second_visits = visits;
                 }
             }
         }
 
-        let best_move = best_child
-            .and_then(|c| self.tree.nodes[c].action)
-            .map(|m| m.to_string());
+        let best_move = best_edge.map(|e| self.tree.edges[e].action().to_string());
 
         // Extract principal variation by following most-visited children.
         let mut pv = Vec::new();
         let mut curr = 0usize;
         for _ in 0..64 {
-            let Some(range) = self.tree.nodes[curr].children.clone() else {
+            let Some(erange) = self.tree.nodes[curr].edges_range() else {
                 break;
             };
-            let mut pick: Option<usize> = None;
+            let mut pick_edge: Option<usize> = None;
+            let mut pick_child: usize = 0;
             let mut max_v = 0u32;
             let mut max_q = f32::NEG_INFINITY;
-            for c in range {
+            for e in erange {
+                let edge = self.tree.edges[e];
+                if edge.child == NO_IDX {
+                    continue;
+                }
+                let c = edge.child as usize;
                 let ch = &self.tree.nodes[c];
                 if ch.visits == 0 {
                     continue;
@@ -567,16 +761,15 @@ impl UciSearch {
                 if ch.visits > max_v || (ch.visits == max_v && q > max_q) {
                     max_v = ch.visits;
                     max_q = q;
-                    pick = Some(c);
+                    pick_edge = Some(e);
+                    pick_child = c;
                 }
             }
-            let Some(next_idx) = pick else {
+            let Some(pe) = pick_edge else {
                 break;
             };
-            if let Some(mv) = self.tree.nodes[next_idx].action {
-                pv.push(mv.to_string());
-            }
-            curr = next_idx;
+            pv.push(self.tree.edges[pe].action().to_string());
+            curr = pick_child;
         }
 
         let avg_depth = if self.depth_samples > 0 {
@@ -609,23 +802,24 @@ impl UciSearch {
     /// `Vec<(uci, visits, q_from_root, prior)>`.
     #[pyo3(signature = (limit = 5))]
     pub fn top_moves(&self, limit: usize) -> Vec<(String, u32, f32, f32)> {
-        let Some(range) = self.tree.nodes[0].children.clone() else {
+        let Some(erange) = self.tree.nodes[0].edges_range() else {
             return Vec::new();
         };
-        let mut items: Vec<(String, u32, f32, f32)> = range
-            .map(|c| {
-                let ch = &self.tree.nodes[c];
-                let q = if ch.visits > 0 {
-                    (-ch.value_sum / ch.visits as f64) as f32
+        let mut items: Vec<(String, u32, f32, f32)> = erange
+            .map(|e| {
+                let edge = self.tree.edges[e];
+                let (visits, q) = if edge.child != NO_IDX {
+                    let ch = &self.tree.nodes[edge.child as usize];
+                    let q = if ch.visits > 0 {
+                        (-ch.value_sum / ch.visits as f64) as f32
+                    } else {
+                        0.0
+                    };
+                    (ch.visits, q)
                 } else {
-                    0.0
+                    (0, 0.0)
                 };
-                (
-                    ch.action.map(|m| m.to_string()).unwrap_or_default(),
-                    ch.visits,
-                    q,
-                    ch.prior,
-                )
+                (edge.action().to_string(), visits, q, edge.prior_f32())
             })
             .collect();
         items.sort_by(|a, b| {
@@ -661,7 +855,7 @@ impl UciSearch {
                 return Ok((true, self.tree.nodes[0].visits));
             }
             let mut cur_idx = 0usize;
-            let mut cur_state = self.tree.nodes[0].state.unwrap();
+            let mut cur_state = self.tree.node_state(0);
             let mut added_hashes = Vec::with_capacity(delta.len());
             let mut matched_all = true;
 
@@ -673,9 +867,17 @@ impl UciSearch {
                 added_hashes.push(next_state.hash);
 
                 let found = self.tree.nodes[cur_idx]
-                    .children
-                    .clone()
-                    .and_then(|range| range.into_iter().find(|&c| self.tree.nodes[c].action == Some(mv)));
+                    .edges_range()
+                    .and_then(|erange| {
+                        erange.into_iter().find_map(|e| {
+                            let edge = self.tree.edges[e];
+                            if edge.action() == mv && edge.child != NO_IDX {
+                                Some(edge.child as usize)
+                            } else {
+                                None
+                            }
+                        })
+                    });
 
                 if let Some(child_idx) = found {
                     cur_idx = child_idx;
@@ -687,13 +889,19 @@ impl UciSearch {
             }
 
             if matched_all && self.tree.nodes[cur_idx].visits > 0 {
-                let compacted = compact_subtree(&self.tree.nodes, cur_idx, cur_state);
-                self.tree.nodes = compacted;
+                let (new_nodes, new_edges, new_states) =
+                    compact_subtree(&self.tree.nodes, &self.tree.edges, cur_idx, cur_state, 0);
+                self.tree.nodes = new_nodes;
+                self.tree.edges = new_edges;
+                self.tree.states = new_states;
                 self.tree.root_history.extend(added_hashes);
                 self.tree.root_moves = move_list;
+                self.arena_full = false;
                 self.max_depth_seen = 0;
                 self.depth_sum = 0;
                 self.depth_samples = 0;
+                self.gc_count = 0;
+                self.gc_nodes_freed = 0;
                 return Ok((true, self.tree.nodes[0].visits));
             }
         }
@@ -711,38 +919,46 @@ impl UciSearch {
 
         let player = side_to_player(&st.board);
         self.tree = UciTree {
-            nodes: vec![UciNode::new_root(st, player)],
+            nodes: vec![UciNode::new_root(player)],
+            edges: Vec::new(),
+            states: vec![st],
             root_history: history,
             start_fen: norm_fen,
             root_moves: move_list,
         };
+        self.arena_full = false;
         self.max_depth_seen = 0;
         self.depth_sum = 0;
         self.depth_samples = 0;
+        self.gc_count = 0;
+        self.gc_nodes_freed = 0;
         Ok((false, 0))
     }
 
     #[inline]
-    fn select_best_child_gumbel(&self, parent_idx: usize) -> usize {
+    fn select_best_edge_gumbel(&self, parent_idx: usize) -> usize {
         let parent = &self.tree.nodes[parent_idx];
-        let range = parent.children.clone().unwrap();
-        let len = range.len();
+        let erange = parent.edges_range().unwrap();
+        let len = erange.len();
 
         let mut sum_visits = 0u32;
         let mut max_visits = 0u32;
         let mut sum_prior = 0.0f32;
         let mut weighted_q = 0.0f32;
-        for c in range.clone() {
-            let ch = &self.tree.nodes[c];
-            let n_eff = ch.visits + ch.in_flight;
-            if n_eff > 0 {
-                let q = ((-ch.value_sum as f32) - self.virtual_loss * (ch.in_flight as f32))
-                    / (n_eff as f32);
-                sum_visits += n_eff;
-                max_visits = max_visits.max(n_eff);
-                let p = ch.prior.max(MIN_PRIOR);
-                sum_prior += p;
-                weighted_q += p * q;
+        for e in erange.clone() {
+            let edge = self.tree.edges[e];
+            if edge.child != NO_IDX {
+                let ch = &self.tree.nodes[edge.child as usize];
+                let n_eff = ch.visits + ch.in_flight;
+                if n_eff > 0 {
+                    let q = ((-ch.value_sum as f32) - self.virtual_loss * (ch.in_flight as f32))
+                        / (n_eff as f32);
+                    sum_visits += n_eff;
+                    max_visits = max_visits.max(n_eff);
+                    let p = edge.prior_f32().max(MIN_PRIOR);
+                    sum_prior += p;
+                    weighted_q += p * q;
+                }
             }
         }
         let mixed_value = if sum_visits > 0 && sum_prior > 0.0 {
@@ -755,12 +971,17 @@ impl UciSearch {
         let mut q_vals = [0.0f32; MAX_LEGAL_MOVES];
         let mut min_q = f32::INFINITY;
         let mut max_q = f32::NEG_INFINITY;
-        for (i, c) in range.clone().enumerate() {
-            let ch = &self.tree.nodes[c];
-            let n_eff = ch.visits + ch.in_flight;
-            let q = if n_eff > 0 {
-                ((-ch.value_sum as f32) - self.virtual_loss * (ch.in_flight as f32))
-                    / (n_eff as f32)
+        for (i, e) in erange.clone().enumerate() {
+            let edge = self.tree.edges[e];
+            let q = if edge.child != NO_IDX {
+                let ch = &self.tree.nodes[edge.child as usize];
+                let n_eff = ch.visits + ch.in_flight;
+                if n_eff > 0 {
+                    ((-ch.value_sum as f32) - self.virtual_loss * (ch.in_flight as f32))
+                        / (n_eff as f32)
+                } else {
+                    mixed_value
+                }
             } else {
                 mixed_value
             };
@@ -776,38 +997,47 @@ impl UciSearch {
         let range_q = (max_q - min_q).max(1e-8);
         let scale = (self.c_visit + max_visits as f32) * self.c_scale;
         let mut improved = [0.0f32; MAX_LEGAL_MOVES];
-        for (i, c) in range.clone().enumerate() {
+        for (i, e) in erange.clone().enumerate() {
             let sigma_q = scale * (q_vals[i] - min_q) / range_q;
-            improved[i] = self.tree.nodes[c].log_prior + sigma_q;
+            let log_prior = self.tree.edges[e].prior_f32().max(MIN_PRIOR).ln();
+            improved[i] = log_prior + sigma_q;
         }
         softmax_in_place(&mut improved[..len]);
 
         let denom = 1.0 + sum_visits as f32;
-        let mut best_c = range.start;
+        let mut best_e = erange.start;
         let mut best_score = f32::NEG_INFINITY;
-        for (i, c) in range.enumerate() {
-            let ch = &self.tree.nodes[c];
-            let n_eff = (ch.visits + ch.in_flight) as f32;
+        for (i, e) in erange.enumerate() {
+            let edge = self.tree.edges[e];
+            let (n_eff, unexpanded_inflight) = if edge.child != NO_IDX {
+                let ch = &self.tree.nodes[edge.child as usize];
+                (
+                    (ch.visits + ch.in_flight) as f32,
+                    ch.in_flight > 0 && !ch.is_expanded() && ch.terminal_kind == TERM_UNKNOWN,
+                )
+            } else {
+                (0.0, false)
+            };
             let mut score = improved[i] - n_eff / denom;
             // Avoid guaranteed virtual-loss collisions on an unexpanded leaf already queued for GPU eval.
-            if ch.in_flight > 0 && ch.children.is_none() && ch.terminal_kind == TERM_UNKNOWN {
+            if unexpanded_inflight {
                 score -= 2.0;
             }
             if score > best_score {
                 best_score = score;
-                best_c = c;
+                best_e = e;
             }
         }
-        best_c
+        best_e
     }
 
     #[inline]
-    fn select_best_child(&self, parent_idx: usize) -> usize {
+    fn select_best_edge(&self, parent_idx: usize) -> usize {
         if self.use_gumbel {
-            return self.select_best_child_gumbel(parent_idx);
+            return self.select_best_edge_gumbel(parent_idx);
         }
         let parent = &self.tree.nodes[parent_idx];
-        let range = parent.children.clone().unwrap();
+        let erange = parent.edges_range().unwrap();
         let parent_n = parent.visits + parent.in_flight;
         let parent_q = if parent.visits > 0 {
             (parent.value_sum / parent.visits as f64) as f32
@@ -816,10 +1046,13 @@ impl UciSearch {
         };
 
         let mut visited_policy = 0.0f32;
-        for c in range.clone() {
-            let ch = &self.tree.nodes[c];
-            if ch.visits + ch.in_flight > 0 {
-                visited_policy += ch.prior;
+        for e in erange.clone() {
+            let edge = self.tree.edges[e];
+            if edge.child != NO_IDX {
+                let ch = &self.tree.nodes[edge.child as usize];
+                if ch.visits + ch.in_flight > 0 {
+                    visited_policy += edge.prior_f32();
+                }
             }
         }
         let fpu_red = if parent_idx == 0 {
@@ -833,74 +1066,180 @@ impl UciSearch {
                 * (((parent_n as f32 + self.c_puct_base) / self.c_puct_base).ln());
         let parent_sqrt = (parent_n.max(1) as f32).sqrt();
 
-        let mut best_c = range.start;
+        let mut best_e = erange.start;
         let mut best_score = f32::NEG_INFINITY;
-        for c in range {
-            let ch = &self.tree.nodes[c];
-            let n_eff = ch.visits + ch.in_flight;
-            let q = if n_eff > 0 {
-                ((-ch.value_sum as f32) - self.virtual_loss * (ch.in_flight as f32))
-                    / (n_eff as f32)
+        for e in erange {
+            let edge = self.tree.edges[e];
+            let (n_eff, q) = if edge.child != NO_IDX {
+                let ch = &self.tree.nodes[edge.child as usize];
+                let n = ch.visits + ch.in_flight;
+                let q = if n > 0 {
+                    ((-ch.value_sum as f32) - self.virtual_loss * (ch.in_flight as f32))
+                        / (n as f32)
+                } else {
+                    fpu
+                };
+                (n, q)
             } else {
-                fpu
+                (0, fpu)
             };
-            let u = c_puct_eff * ch.prior * parent_sqrt / ((n_eff + 1) as f32);
+            let u = c_puct_eff * edge.prior_f32() * parent_sqrt / ((n_eff + 1) as f32);
             let score = q + u;
             if score > best_score {
                 best_score = score;
-                best_c = c;
+                best_e = e;
             }
         }
-        best_c
+        best_e
     }
 
-    fn select_leaf_with_vl(&mut self) -> (usize, usize) {
+    fn select_leaf_with_vl(&mut self) -> Option<(usize, usize)> {
         let mut curr = 0usize;
         let mut depth = 0usize;
         loop {
-            let has_children = matches!(&self.tree.nodes[curr].children, Some(r) if !r.is_empty());
-            if !has_children {
+            let has_edges = matches!(self.tree.nodes[curr].edges_range(), Some(r) if !r.is_empty());
+            if !has_edges {
                 break;
             }
-            let next = self.select_best_child(curr);
-            if self.tree.nodes[next].state.is_none() {
-                let mv = self.tree.nodes[next].action.unwrap();
-                let pst = self.tree.nodes[curr].state.unwrap();
-                self.tree.nodes[next].state = Some(pst.make_child(mv));
+            let edge_idx = self.select_best_edge(curr);
+            let mv = self.tree.edges[edge_idx].action();
+            let existing_child = self.tree.edges[edge_idx].child;
+            if existing_child != NO_IDX {
+                let c = existing_child as usize;
+                self.tree.ensure_child_state(curr, c, mv);
+                curr = c;
+            } else {
+                if self.tree.nodes.len() >= self.max_nodes {
+                    return None;
+                }
+                let pst = self.tree.node_state(curr);
+                let s_idx = self.tree.states.len() as u32;
+                self.tree.states.push(pst.make_child(mv));
+                let child_player = self.tree.nodes[curr].player.opponent();
+                let new_idx = self.tree.nodes.len();
+                self.tree
+                    .nodes
+                    .push(UciNode::new_child(child_player, curr, s_idx));
+                self.tree.edges[edge_idx].child = new_idx as u32;
+                curr = new_idx;
             }
-            curr = next;
             depth += 1;
         }
         add_virtual_loss(&mut self.tree.nodes, curr);
-        (curr, depth)
+        Some((curr, depth))
     }
 
-    fn expand_node(&mut self, leaf_idx: usize, legal_moves: Vec<ChessMove>, priors: &[f32]) {
-        if self.tree.nodes[leaf_idx].children.is_some() {
-            return;
+    fn expand_node(&mut self, leaf_idx: usize, legal_moves: Vec<ChessMove>, priors: &[f32]) -> bool {
+        if self.tree.nodes[leaf_idx].is_expanded() {
+            return false;
         }
-        if self.tree.nodes.len() >= self.max_nodes {
-            return;
+        let n = legal_moves.len();
+        if self.tree.edges.len().saturating_add(n) >= NO_IDX as usize {
+            return false;
         }
-        let first_child = self.tree.nodes.len();
-        let child_player = self.tree.nodes[leaf_idx].player.opponent();
-        self.tree.nodes.reserve(legal_moves.len());
+        let first_edge = self.tree.edges.len();
+        self.tree.edges.reserve(n);
         for (j, mv) in legal_moves.into_iter().enumerate() {
-            self.tree
-                .nodes
-                .push(UciNode::new_child(child_player, priors[j], mv, leaf_idx));
+            self.tree.edges.push(UciEdge::new(mv, priors[j]));
         }
-        self.tree.nodes[leaf_idx].children = Some(first_child..self.tree.nodes.len());
+        self.tree.nodes[leaf_idx].first_edge = first_edge as u32;
+        self.tree.nodes[leaf_idx].num_edges = n as u16;
+        true
     }
 
-    /// Evaluate a leaf's terminal status; returns `Some(value)` if terminal, or `None` with legal moves.
+    /// Reclaim cold depth >= 2 nodes from the arena so search can continue indefinitely in bounded RAM.
+    /// Must ONLY be called when zero GPU batches are in-flight (`in_flight == 0` for every node).
+    fn try_gc_arena(&mut self) -> bool {
+        let total = self.tree.nodes.len();
+        if total <= 1 {
+            return false;
+        }
+        let target_nodes = (self.max_nodes * 55) / 100;
+        let min_freed = (self.max_nodes / 10).max(1);
+        let max_allowed_after = total.saturating_sub(min_freed);
+
+        let mut is_protected = vec![false; total];
+        is_protected[0] = true;
+        let mut protected_count = 1usize;
+        if let Some(erange) = self.tree.nodes[0].edges_range() {
+            for e in erange {
+                let c = self.tree.edges[e].child;
+                if c != NO_IDX {
+                    let ci = c as usize;
+                    if !is_protected[ci] {
+                        is_protected[ci] = true;
+                        protected_count += 1;
+                    }
+                }
+            }
+        }
+        if protected_count > max_allowed_after {
+            return false;
+        }
+
+        let mut hist = [0u64; 256];
+        let mut above_hist = 0usize;
+        for (idx, node) in self.tree.nodes.iter().enumerate() {
+            if is_protected[idx] {
+                continue;
+            }
+            let v = node.visits as usize;
+            if v < 256 {
+                hist[v] += 1;
+            } else {
+                above_hist += 1;
+            }
+        }
+
+        let mut kept = total;
+        let mut prune_le = 1u32;
+        for v in 0..256 {
+            kept = kept.saturating_sub(hist[v] as usize);
+            prune_le = (v as u32).max(1);
+            if kept <= target_nodes {
+                break;
+            }
+        }
+
+        if kept > target_nodes && above_hist > 0 {
+            let mut high_visits = Vec::with_capacity(above_hist);
+            for (idx, node) in self.tree.nodes.iter().enumerate() {
+                if !is_protected[idx] && node.visits >= 256 {
+                    high_visits.push(node.visits);
+                }
+            }
+            high_visits.sort_unstable();
+            let need_drop = kept - target_nodes;
+            prune_le = high_visits[(need_drop - 1).min(high_visits.len() - 1)];
+        }
+
+        let (new_nodes, new_edges, new_states) = compact_subtree(
+            &self.tree.nodes,
+            &self.tree.edges,
+            0,
+            self.tree.node_state(0),
+            prune_le,
+        );
+        if new_nodes.len() > max_allowed_after {
+            return false;
+        }
+        let freed = total.saturating_sub(new_nodes.len()) as u64;
+        self.tree.nodes = new_nodes;
+        self.tree.edges = new_edges;
+        self.tree.states = new_states;
+        self.gc_count += 1;
+        self.gc_nodes_freed += freed;
+        true
+    }
+
+    /// Evaluate a leaf's terminal status; returns `Ok(value)` if terminal, or `Err(legal_moves)`.
     fn classify_leaf(&mut self, leaf_idx: usize, depth: usize) -> Result<f32, Vec<ChessMove>> {
         match self.tree.nodes[leaf_idx].terminal_kind {
             TERM_DRAW => return Ok(0.0),
             TERM_CHECKMATE => return Ok(mate_value_at_depth(depth)),
             _ => {}
         }
-        let st = self.tree.nodes[leaf_idx].state.unwrap();
+        let st = self.tree.node_state(leaf_idx);
         let legal: Vec<ChessMove> = MoveGen::new_legal(&st.board).collect();
         if legal.is_empty() {
             if st.board.checkers().0 != 0 {
@@ -935,13 +1274,14 @@ impl UciSearch {
         &mut self,
         batch_size: usize,
         other_pending: Option<&[(usize, Vec<ChessMove>, usize)]>,
+        other_reserved_edges: usize,
     ) -> CollectedBatch {
         let mut pending: Vec<(usize, Vec<ChessMove>, usize)> = Vec::with_capacity(batch_size);
         let mut unique_misses: Vec<(usize, EvalKey, u64, usize)> = Vec::with_capacity(batch_size);
         let mut dedup_map: DedupMap = DedupMap::with_capacity_and_hasher(batch_size, Default::default());
         let mut collisions: Vec<usize> = Vec::new();
 
-        let target_batch = if self.tree.nodes[0].visits == 0 && self.tree.nodes[0].children.is_none() {
+        let target_batch = if self.tree.nodes[0].visits == 0 && !self.tree.nodes[0].is_expanded() {
             1
         } else {
             batch_size
@@ -950,9 +1290,14 @@ impl UciSearch {
         let max_immediate = target_batch * 2;
         let mut sims_immediate = 0u64;
         let mut cache_hits = 0u64;
+        let mut reserved_edges = 0usize;
+        let mut arena_full = false;
 
         while unique_misses.len() < target_batch {
-            let (leaf_idx, depth) = self.select_leaf_with_vl();
+            let Some((leaf_idx, depth)) = self.select_leaf_with_vl() else {
+                arena_full = true;
+                break;
+            };
             if depth > self.max_depth_seen {
                 self.max_depth_seen = depth;
             }
@@ -987,7 +1332,24 @@ impl UciSearch {
                 Err(l) => l,
             };
 
-            let st = self.tree.nodes[leaf_idx].state.unwrap();
+            // Defensive u32 edge index overflow guard.
+            if self
+                .tree
+                .edges
+                .len()
+                .saturating_add(other_reserved_edges)
+                .saturating_add(reserved_edges)
+                .saturating_add(legal.len())
+                >= NO_IDX as usize
+            {
+                remove_virtual_loss(&mut self.tree.nodes, leaf_idx);
+                self.depth_sum = self.depth_sum.saturating_sub(depth as u64);
+                self.depth_samples = self.depth_samples.saturating_sub(1);
+                arena_full = true;
+                break;
+            }
+
+            let st = self.tree.node_state(leaf_idx);
             let key = EvalKey {
                 board: st.board,
                 move_count: st.move_count,
@@ -1008,11 +1370,15 @@ impl UciSearch {
                         cache_hits += 1;
 
                         remove_virtual_loss(&mut self.tree.nodes, leaf_idx);
-                        self.expand_node(leaf_idx, legal, &probs[..n_legal]);
-                        self.tree.nodes[leaf_idx].raw_value = cached_val;
-                        backpropagate(&mut self.tree.nodes, leaf_idx, cached_val);
-                        sims_immediate += 1;
-                        if sims_immediate >= max_immediate as u64 {
+                        if self.expand_node(leaf_idx, legal, &probs[..n_legal]) {
+                            self.tree.nodes[leaf_idx].raw_value = cached_val;
+                            backpropagate(&mut self.tree.nodes, leaf_idx, cached_val);
+                            sims_immediate += 1;
+                            if sims_immediate >= max_immediate as u64 {
+                                break;
+                            }
+                        } else {
+                            arena_full = true;
                             break;
                         }
                         continue;
@@ -1021,6 +1387,7 @@ impl UciSearch {
             }
 
             // GPU miss (deduplicate transpositions inside the mini-batch)
+            reserved_edges = reserved_edges.saturating_add(legal.len());
             let pk = PreHashedKey { hash, key };
             if let Some(&u) = dedup_map.get(&pk) {
                 pending.push((leaf_idx, legal, u));
@@ -1048,6 +1415,8 @@ impl UciSearch {
             sims_immediate,
             cache_hits,
             max_n_legal,
+            reserved_edges,
+            arena_full,
         }
     }
 
@@ -1150,10 +1519,11 @@ impl UciSearch {
             let n_legal = legal.len();
             let priors = &norm_probs[u * max_n_legal..u * max_n_legal + n_legal];
             let val = norm_vals[u];
-            self.expand_node(leaf_idx, legal, priors);
-            self.tree.nodes[leaf_idx].raw_value = val;
-            backpropagate(&mut self.tree.nodes, leaf_idx, val);
-            sims_done += 1;
+            if self.expand_node(leaf_idx, legal, priors) {
+                self.tree.nodes[leaf_idx].raw_value = val;
+                backpropagate(&mut self.tree.nodes, leaf_idx, val);
+                sims_done += 1;
+            }
         }
 
         (sims_done, n_unique as u64, batch.cache_hits)
@@ -1169,7 +1539,7 @@ impl UciSearch {
         let mut bb_arr: PyReadwriteArrayDyn<i64> = proto.bitboard_views[slot].extract(py)?;
         let bb_slice = bb_arr.as_slice_mut()?;
         for (u, &(leaf_idx, _, _, _)) in batch.unique_misses.iter().enumerate() {
-            let st = self.tree.nodes[leaf_idx].state.unwrap();
+            let st = self.tree.node_state(leaf_idx);
             let off = u * BITBOARD_WORDS;
             bb_slice[off..off + BITBOARD_WORDS].copy_from_slice(&to_bitboards_from_parts(
                 &st.board,
@@ -1216,13 +1586,20 @@ impl UciSearch {
         let mut remaining = num_batches;
 
         // Bootstrap an unexpanded root synchronously so children exist before 2-slot pipelining.
-        if self.tree.nodes[0].visits == 0 && self.tree.nodes[0].children.is_none() {
+        if self.tree.nodes[0].visits == 0 && !self.tree.nodes[0].is_expanded() {
             let sync_proto = EvaluatorProtocol::from_evaluator(py, nn_evaluator)?;
             let (s, e, h) = self.step_one_batch(py, 1, nn_evaluator, &sync_proto)?;
             total_sims += s;
             total_evals += e;
             total_hits += h;
             remaining -= 1;
+            if self.arena_full {
+                if self.try_gc_arena() {
+                    self.arena_full = false;
+                } else {
+                    return Ok((total_sims, total_evals, total_hits, self.tree.nodes[0].visits));
+                }
+            }
             if remaining == 0 {
                 return Ok((total_sims, total_evals, total_hits, self.tree.nodes[0].visits));
             }
@@ -1234,16 +1611,20 @@ impl UciSearch {
         for _ in 0..remaining {
             // Collect next batch while previous GPU slot (if any) is running asynchronously!
             let cur = {
-                let other_pending = in_flight.as_ref().map(|(_, b)| b.pending.as_slice());
-                self.collect_batch(batch_size, other_pending)
+                let (other_pending, other_reserved_edges) = match in_flight.as_ref() {
+                    Some((_, b)) => (Some(b.pending.as_slice()), b.reserved_edges),
+                    None => (None, 0),
+                };
+                self.collect_batch(batch_size, other_pending, other_reserved_edges)
             };
+            let hit_arena_full = cur.arena_full;
 
             if cur.unique_misses.is_empty() {
                 self.revert_batch_vl(&cur);
                 total_sims += cur.sims_immediate;
                 total_hits += cur.cache_hits;
 
-                // Drain any in-flight GPU slot so tree gets fresh children before next iteration.
+                // Drain any in-flight GPU slot so all `in_flight == 0` before continuing or running GC.
                 if let Some((prev_slot, prev_batch)) = in_flight.take() {
                     let finish_res = proto.finish_fn.call1(py, (prev_slot,));
                     let decoded = finish_res.and_then(|obj| {
@@ -1255,8 +1636,17 @@ impl UciSearch {
                     total_sims += s;
                     total_evals += e;
                     total_hits += h;
-                } else if cur.sims_immediate == 0 {
+                } else if cur.sims_immediate == 0 && !hit_arena_full {
                     break;
+                }
+                if hit_arena_full {
+                    if self.try_gc_arena() {
+                        self.arena_full = false;
+                        continue;
+                    } else {
+                        self.arena_full = true;
+                        break;
+                    }
                 }
                 continue;
             }
@@ -1301,6 +1691,28 @@ impl UciSearch {
             }
 
             in_flight = Some((cur_slot, cur));
+            if hit_arena_full {
+                // Drain the just-submitted batch so zero GPU slots remain in-flight before GC.
+                if let Some((last_slot, last_batch)) = in_flight.take() {
+                    let finish_res = proto.finish_fn.call1(py, (last_slot,));
+                    let decoded = finish_res.and_then(|obj| {
+                        self.decode_eval_outputs(py, obj, &last_batch, true, proto.returns_logits)
+                    });
+                    self.revert_batch_vl(&last_batch);
+                    let (probs, vals) = decoded?;
+                    let (s, e, h) = self.commit_batch(last_batch, &probs, &vals);
+                    total_sims += s;
+                    total_evals += e;
+                    total_hits += h;
+                }
+                if self.try_gc_arena() {
+                    self.arena_full = false;
+                    continue;
+                } else {
+                    self.arena_full = true;
+                    break;
+                }
+            }
         }
 
         // Drain the final in-flight GPU batch.
@@ -1327,7 +1739,10 @@ impl UciSearch {
         nn_evaluator: &PyObject,
         proto: &EvaluatorProtocol,
     ) -> PyResult<(u64, u64, u64)> {
-        let batch = self.collect_batch(batch_size, None);
+        let batch = self.collect_batch(batch_size, None, 0);
+        if batch.arena_full {
+            self.arena_full = true;
+        }
         if batch.unique_misses.is_empty() {
             self.revert_batch_vl(&batch);
             return Ok((batch.sims_immediate, 0, batch.cache_hits));
@@ -1348,7 +1763,7 @@ impl UciSearch {
                 let mut bb_arr: PyReadwriteArrayDyn<i64> = view.extract(py)?;
                 let bb_slice = bb_arr.as_slice_mut()?;
                 for (u, &(leaf_idx, _, _, _)) in batch.unique_misses.iter().enumerate() {
-                    let st = self.tree.nodes[leaf_idx].state.unwrap();
+                    let st = self.tree.node_state(leaf_idx);
                     let off = u * BITBOARD_WORDS;
                     bb_slice[off..off + BITBOARD_WORDS].copy_from_slice(&to_bitboards_from_parts(
                         &st.board,
@@ -1360,7 +1775,7 @@ impl UciSearch {
                 let mut f_arr: PyReadwriteArrayDyn<half::f16> = view.extract(py)?;
                 let f_slice = f_arr.as_slice_mut()?;
                 for (u, &(leaf_idx, _, _, _)) in batch.unique_misses.iter().enumerate() {
-                    let st = self.tree.nodes[leaf_idx].state.unwrap();
+                    let st = self.tree.node_state(leaf_idx);
                     let planes = to_feature_planes_f16_from_parts(
                         &st.board,
                         st.move_count,
@@ -1417,7 +1832,7 @@ mod tests {
     fn run_rust_oracle_batch(eng: &mut UciSearch, batch_size: usize) -> (u64, usize) {
         let mut pending: Vec<(usize, Vec<ChessMove>)> = Vec::new();
         let mut collisions: Vec<usize> = Vec::new();
-        let target = if eng.tree.nodes[0].visits == 0 && eng.tree.nodes[0].children.is_none() {
+        let target = if eng.tree.nodes[0].visits == 0 && !eng.tree.nodes[0].is_expanded() {
             1
         } else {
             batch_size
@@ -1425,7 +1840,10 @@ mod tests {
         let mut sims = 0u64;
 
         while pending.len() < target {
-            let (leaf_idx, depth) = eng.select_leaf_with_vl();
+            let Some((leaf_idx, depth)) = eng.select_leaf_with_vl() else {
+                eng.arena_full = true;
+                break;
+            };
             if pending.iter().any(|p| p.0 == leaf_idx) {
                 collisions.push(leaf_idx);
                 if collisions.len() >= target.max(8) {
@@ -1483,10 +1901,12 @@ mod tests {
             assert_eq!(eng.tree.nodes[0].visits, 9);
 
             let visited_children = eng.tree.nodes[0]
-                .children
-                .clone()
+                .edges_range()
                 .unwrap()
-                .filter(|&c| eng.tree.nodes[c].visits > 0)
+                .filter(|&e| {
+                    let c = eng.tree.edges[e].child;
+                    c != NO_IDX && eng.tree.nodes[c as usize].visits > 0
+                })
                 .count();
             assert_eq!(
                 visited_children, 8,
@@ -1516,16 +1936,20 @@ mod tests {
         let (reused, root_v) = eng.set_position_internal(None, Some(vec![chosen_mv.clone()])).unwrap();
         assert!(reused, "advancing by an explored move should reuse subtree");
         assert_eq!(root_v, chosen_visits);
-        assert_eq!(eng.tree.nodes[0].parent, None);
+        assert_eq!(eng.tree.nodes[0].parent_idx(), None);
         assert_eq!(eng.tree.root_history.len(), 2);
 
-        // Verify all parent pointers and contiguous child ranges are valid after compaction
+        // Verify all parent pointers and contiguous edge ranges are valid after compaction
         for (idx, node) in eng.tree.nodes.iter().enumerate() {
             assert_eq!(node.in_flight, 0);
-            if let Some(r) = node.children.clone() {
-                for c in r {
-                    assert!(c < eng.tree.nodes.len());
-                    assert_eq!(eng.tree.nodes[c].parent, Some(idx));
+            if let Some(r) = node.edges_range() {
+                for e in r {
+                    assert!(e < eng.tree.edges.len());
+                    let c = eng.tree.edges[e].child;
+                    if c != NO_IDX {
+                        assert!((c as usize) < eng.tree.nodes.len());
+                        assert_eq!(eng.tree.nodes[c as usize].parent_idx(), Some(idx));
+                    }
                 }
             }
         }
@@ -1583,5 +2007,155 @@ mod tests {
         assert!(p_soft[0] > p_soft[1], "ordering must be preserved");
         assert!(p_soft[1] > p_raw[1] * 5.0, "T=1.35 should lift low-prior logit ~6x");
         assert!((p_soft[0] + p_soft[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn uci_node_is_compact() {
+        assert_eq!(
+            std::mem::size_of::<UciEdge>(),
+            8,
+            "UciEdge must be exactly 8 bytes, got {}",
+            std::mem::size_of::<UciEdge>()
+        );
+        assert!(
+            std::mem::size_of::<UciNode>() <= 40,
+            "UciNode grew to {} bytes",
+            std::mem::size_of::<UciNode>()
+        );
+        // Verify pack_move / unpack_move round-trip across normal moves and all 4 promotions.
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "7k/4P3/8/8/8/8/8/4K3 w - - 0 1",
+        ] {
+            let board = Board::from_str(fen).unwrap();
+            let mut promo_count = 0usize;
+            for mv in MoveGen::new_legal(&board) {
+                let rt = unpack_move(pack_move(mv));
+                assert_eq!(rt, mv);
+                if mv.get_promotion().is_some() {
+                    promo_count += 1;
+                }
+            }
+            if fen.starts_with("7k/4P3") {
+                assert_eq!(promo_count, 4, "expected all 4 promotion pieces");
+            }
+        }
+    }
+
+    #[test]
+    fn arena_gc_reclaims_nodes_and_continues_search() {
+        let max_nodes = 200usize;
+        let mut eng = UciSearch::new(
+            1.75, 19652.0, 2.0, 0.33, 0.10, 1.0, false, 50.0, 0.1, 1.35, true, 1024, max_nodes,
+        );
+        for _ in 0..100 {
+            let _ = run_rust_oracle_batch(&mut eng, 8);
+            if eng.arena_full {
+                assert!(eng.try_gc_arena(), "GC must reclaim nodes when max_nodes=200");
+                eng.arena_full = false;
+            }
+        }
+        assert!(eng.gc_stats().0 >= 2, "expected multiple GC passes, got {}", eng.gc_stats().0);
+        assert!(eng.tree_size() <= max_nodes);
+        assert!(
+            eng.tree.nodes[0].visits >= 500,
+            "expected >= 500 root visits, got {}",
+            eng.tree.nodes[0].visits
+        );
+        // Root children must stay materialized with valid pointers.
+        let root_children = eng.tree.nodes[0]
+            .edges_range()
+            .unwrap()
+            .filter(|&e| eng.tree.edges[e].child != NO_IDX)
+            .count();
+        assert_eq!(root_children, 20);
+        for (idx, node) in eng.tree.nodes.iter().enumerate() {
+            assert_eq!(node.in_flight, 0);
+            if let Some(r) = node.edges_range() {
+                for e in r {
+                    assert!(e < eng.tree.edges.len());
+                    let c = eng.tree.edges[e].child;
+                    if c != NO_IDX {
+                        assert!((c as usize) < eng.tree.nodes.len());
+                        assert_eq!(eng.tree.nodes[c as usize].parent_idx(), Some(idx));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_arena_below_root_branching_stops_cleanly() {
+        let max_nodes = 15usize;
+        let mut eng = UciSearch::new(
+            1.75, 19652.0, 2.0, 0.33, 0.10, 1.0, false, 50.0, 0.1, 1.35, true, 1024, max_nodes,
+        );
+        for _ in 0..20 {
+            let _ = run_rust_oracle_batch(&mut eng, 8);
+            if eng.arena_full {
+                let reclaimed = eng.try_gc_arena();
+                assert!(!reclaimed, "GC must fail cleanly when root children fill arena");
+                break;
+            }
+        }
+        assert!(eng.tree_size() <= max_nodes);
+        assert!(eng.is_arena_full());
+        for node in &eng.tree.nodes {
+            assert_eq!(node.in_flight, 0);
+        }
+    }
+
+    #[test]
+    fn arena_cap_stops_cleanly_without_cache_spin() {
+        let max_nodes = 120usize;
+        let mut eng = UciSearch::new(
+            1.75, 19652.0, 2.0, 0.33, 0.10, 1.0, false, 50.0, 0.1, 1.35, true, 1024, max_nodes,
+        );
+        for _ in 0..50 {
+            let batch = eng.collect_batch(8, None, 0);
+            if batch.arena_full {
+                eng.arena_full = true;
+            }
+            if !batch.unique_misses.is_empty() {
+                let n_unique = batch.unique_misses.len();
+                let max_n_legal = batch.max_n_legal;
+                let mut norm_probs = vec![0.0f32; n_unique * max_n_legal];
+                let norm_vals = vec![0.25f32; n_unique];
+                for (u, &(_, _, _, rep_idx)) in batch.unique_misses.iter().enumerate() {
+                    let n_legal = batch.pending[rep_idx].1.len();
+                    let uni = 1.0 / n_legal as f32;
+                    for j in 0..n_legal {
+                        norm_probs[u * max_n_legal + j] = uni;
+                    }
+                }
+                eng.revert_batch_vl(&batch);
+                eng.commit_batch(batch, &norm_probs, &norm_vals);
+            } else {
+                eng.revert_batch_vl(&batch);
+            }
+            if eng.is_arena_full() {
+                break;
+            }
+        }
+
+        assert!(eng.tree_size() <= max_nodes);
+        assert!(eng.is_arena_full(), "search should trip arena_full before spinning");
+        for node in &eng.tree.nodes {
+            if node.terminal_kind == TERM_UNKNOWN && !node.is_expanded() {
+                assert_eq!(
+                    node.visits, 0,
+                    "unexpanded non-terminal node must not receive backpropagated visits"
+                );
+            }
+            assert_eq!(node.in_flight, 0);
+        }
+
+        let visits_before = eng.tree.nodes[0].visits;
+        let follow = eng.collect_batch(8, None, 0);
+        eng.revert_batch_vl(&follow);
+        assert!(follow.arena_full);
+        assert_eq!(follow.sims_immediate, 0);
+        assert!(follow.unique_misses.is_empty());
+        assert_eq!(eng.tree.nodes[0].visits, visits_before);
     }
 }

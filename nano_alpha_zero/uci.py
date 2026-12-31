@@ -113,7 +113,7 @@ class UciEngine:
         batch_size: int = 32,
         max_batch: int = 64,
         eval_cache_size: int = 262144,
-        max_nodes: int = 4000000,
+        max_nodes: int = 2_000_000,
         c_puct: float = 1.75,
         fpu_reduction: float = 0.33,
         c_visit: float = 50.0,
@@ -225,7 +225,7 @@ class UciEngine:
         self.send(
             f"option name EvalCacheSize type spin default {self.eval_cache_size} min 0 max 4194304"
         )
-        self.send(f"option name MaxNodes type spin default {self.max_nodes} min 10000 max 20000000")
+        self.send(f"option name MaxNodes type spin default {self.max_nodes} min 1000 max 20000000")
         self.send(f"option name Cpuct type string default {self.c_puct}")
         self.send(f"option name FpuReduction type string default {self.fpu_reduction}")
         self.send(f"option name CVisit type string default {self.c_visit}")
@@ -418,6 +418,7 @@ class UciEngine:
             new_sims = 0
             last_best_mv: Optional[str] = None
             extended = False
+            last_gc_count = self._search.gc_stats()[0]
 
             # Run 8 overlapped batches per Rust call on GPU (~2.5ms) to amortize double-buffer startup
             batches_per_chunk = 1 if self._eval.backend == "cpu" else 8
@@ -437,6 +438,20 @@ class UciEngine:
                 new_sims += int(sims)
                 now = time.perf_counter()
                 elapsed = now - t0
+
+                gc_count, _ = self._search.gc_stats()
+                if gc_count > last_gc_count:
+                    last_gc_count = gc_count
+                    self.send(
+                        f"info string arena gc #{gc_count} "
+                        f"({self._search.tree_size()}/{self.max_nodes} nodes, {self._search.edge_count()} edges)"
+                    )
+
+                if self._search.is_arena_full():
+                    self.send(
+                        f"info string arena full ({self._search.tree_size()}/{self.max_nodes} nodes), stopping search"
+                    )
+                    break
 
                 if node_limit is not None and new_sims >= node_limit:
                     break
@@ -555,6 +570,7 @@ def main():
     parser.add_argument("--batch-size", type=int, default=32, help="Virtual-loss mini-batch size")
     parser.add_argument("--max-batch", type=int, default=64, help="Max TRT/CUDA-graph batch size")
     parser.add_argument("--eval-cache-size", type=int, default=262144)
+    parser.add_argument("--max-nodes", type=int, default=2_000_000, help="Maximum materialized MCTS tree nodes (mid-search GC reclaims cold nodes)")
     parser.add_argument("--plan-path", type=str, default=None, help="Optional TensorRT .plan cache path")
     parser.add_argument("--no-se-conv1x1", action="store_true", help="Disable 1x1-conv SE TRT export")
     parser.add_argument("--trt-opt-level", type=int, default=5)
@@ -590,6 +606,7 @@ def main():
         batch_size=args.batch_size,
         max_batch=args.max_batch,
         eval_cache_size=args.eval_cache_size,
+        max_nodes=args.max_nodes,
         tree_reuse=not args.no_tree_reuse,
         plan_path=args.plan_path,
         se_conv1x1=not args.no_se_conv1x1,
