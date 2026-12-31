@@ -1,7 +1,10 @@
 [project]
 name = "nano-alpha-zero"
 version = "0.1.0"
-description = "AlphaZero Chess replicate"
+description = "From-scratch AlphaZero chess engine in Rust, PyTorch, and TensorRT (~3050 Elo, 3.8M params)"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Timilehin Fasipe" }]
 requires-python = ">=3.10"
 dependencies = [
     "chess",
@@ -10,8 +13,11 @@ dependencies = [
     "torch",
     "pygame",
     "tensorboard",
-    "wandb"
+    "wandb",
 ]
+
+[project.optional-dependencies]
+trt = ["tensorrt", "onnx"]
 
 [build-system]
 requires = ["setuptools"]

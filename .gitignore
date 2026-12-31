@@ -18,6 +18,12 @@ checkpoints/
 latest_model.pth
 test_model.pth
 processed_chess_data.h5
+*.plan
+*.plan.meta.json
+*.onnx
+*.engine
+*.cache
+*.pgn
 
 ### Logs and Profiles ###
 profiles/
